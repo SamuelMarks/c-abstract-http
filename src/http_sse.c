@@ -102,7 +102,7 @@ NO_DISCARD c_abstract_http_error_t sse_parser_init(
     struct sse_parser_ctx *ctx, const struct c_abstract_http_sse_config *config,
     c_abstract_http_sse_on_event on_evt, c_abstract_http_sse_on_error on_err,
     c_abstract_http_sse_on_close on_cls, void *user_data) {
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   LOG_DEBUG("sse_parser_init: Entering");
   if (!ctx) {
     LOG_DEBUG("sse_parser_init: Error EINVAL");
@@ -114,33 +114,29 @@ NO_DISCARD c_abstract_http_error_t sse_parser_init(
   ctx->line_buffer = (char *)malloc(ctx->line_capacity);
   if (!ctx->line_buffer) {
     LOG_DEBUG("sse_parser_init: Error ENOMEM (line_buffer)");
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
   ctx->data_capacity = 4096;
   ctx->current_data = (char *)malloc(ctx->data_capacity);
   if (!ctx->current_data) {
     LOG_DEBUG("sse_parser_init: Error ENOMEM (current_data)");
-    free(ctx->line_buffer);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
   rc = sse_strdup("message", &ctx->current_event);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     LOG_DEBUG("sse_parser_init: Error sse_strdup failed with %d", rc);
-    free(ctx->current_data);
-    free(ctx->line_buffer);
-    return rc;
+    goto cleanup;
   }
 
   if (config && config->last_event_id) {
     rc = sse_strdup(config->last_event_id, &ctx->last_event_id);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       LOG_DEBUG("sse_parser_init: Error sse_strdup failed with %d", rc);
-      free(ctx->current_event);
-      free(ctx->current_data);
-      free(ctx->line_buffer);
-      return rc;
+      goto cleanup;
     }
   }
   if (config && config->retry_timeout_ms > 0) {
@@ -156,6 +152,14 @@ NO_DISCARD c_abstract_http_error_t sse_parser_init(
 
   LOG_DEBUG("sse_parser_init: Success");
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  free(ctx->last_event_id);
+  free(ctx->current_event);
+  free(ctx->current_data);
+  free(ctx->line_buffer);
+  memset(ctx, 0, sizeof(*ctx));
+  return rc;
 }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
@@ -707,8 +711,8 @@ sse_run_sync_attempt(struct HttpClient *client, struct HttpRequest *req,
   req->on_chunk_user_data = bridge.prev_user_data;
 
   if (!res) {
-    return sse_fail_sync_loop(parser, on_err, user_data,
-                              C_ABSTRACT_HTTP_SUCCESS);
+    *out_done = 1;
+    return C_ABSTRACT_HTTP_SUCCESS;
   }
 
   status_code = res->status_code;
@@ -993,22 +997,24 @@ sse_async_start_attempt(struct sse_loop_async_ctx *lctx) {
   rc = http_loop_add_timer(lctx->client->loop, 0, sse_async_poll_timer_cb, lctx,
                            &lctx->timer_id);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    c_abstract_http_error_t rrc = C_ABSTRACT_HTTP_SUCCESS;
+    c_abstract_http_error_t frc;
     if (lctx->future.response) {
       struct HttpResponse *fres = lctx->future.response;
-      c_abstract_http_error_t rrc;
       lctx->future.response = NULL;
       rrc = sse_free_owned_response(fres);
       if (rrc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rrc;
+        goto free_attempt_future;
       }
     }
-    {
-      c_abstract_http_error_t frc;
-      lctx->future_active = 0;
-      frc = http_future_free(&lctx->future);
-      if (frc != C_ABSTRACT_HTTP_SUCCESS) {
-        return frc;
-      }
+  free_attempt_future:;
+    lctx->future_active = 0;
+    frc = http_future_free(&lctx->future);
+    if (frc != C_ABSTRACT_HTTP_SUCCESS) {
+      return frc;
+    }
+    if (rrc != C_ABSTRACT_HTTP_SUCCESS) {
+      return rrc;
     }
     return rc;
   }
@@ -1100,7 +1106,7 @@ sse_async_poll_timer_cb(struct ModalityEventLoop *loop, int timer_id,
     if (res) {
       c_abstract_http_error_t rrc = sse_free_owned_response(res);
       if (rrc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rrc;
+        return sse_async_notify_err(lctx, rrc);
       }
     }
     return sse_async_notify_err(lctx, rc);
@@ -1110,7 +1116,7 @@ sse_async_poll_timer_cb(struct ModalityEventLoop *loop, int timer_id,
     if (res) {
       c_abstract_http_error_t rrc = sse_free_owned_response(res);
       if (rrc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rrc;
+        return sse_async_notify_err(lctx, rrc);
       }
     }
     return sse_async_notify_err(lctx, lctx->stream_err);
@@ -1120,7 +1126,7 @@ sse_async_poll_timer_cb(struct ModalityEventLoop *loop, int timer_id,
     if (res) {
       c_abstract_http_error_t rrc = sse_free_owned_response(res);
       if (rrc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rrc;
+        return sse_async_notify_err(lctx, rrc);
       }
     }
     if ((send_rc == C_ABSTRACT_HTTP_ERR_IO ||
@@ -1344,9 +1350,10 @@ c_abstract_http_sse_free(struct HttpRequest *req) {
         lctx->future_active = 0;
         frc = http_future_free(&lctx->future);
         if (frc != C_ABSTRACT_HTTP_SUCCESS) {
-          goto finish_free;
+          goto cancel_sse_timer;
         }
       }
+    cancel_sse_timer:;
       if (lctx->timer_id > 0 && lctx->client && lctx->client->loop) {
         int tid = lctx->timer_id;
         lctx->timer_id = 0;
@@ -1357,13 +1364,17 @@ c_abstract_http_sse_free(struct HttpRequest *req) {
       }
     }
 
-  finish_free:
+  finish_free:;
     rch = sse_parser_destroy(pctx);
+    if (rch != C_ABSTRACT_HTTP_SUCCESS) {
+      goto free_sse_ctx_mem;
+    }
+  free_sse_ctx_mem:;
+    free(pctx);
+    req->sse_ctx = NULL;
     if (rch != C_ABSTRACT_HTTP_SUCCESS) {
       return rch;
     }
-    free(pctx);
-    req->sse_ctx = NULL;
     if (crc != C_ABSTRACT_HTTP_SUCCESS) {
       return crc;
     }

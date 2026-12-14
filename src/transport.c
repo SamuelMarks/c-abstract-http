@@ -156,12 +156,9 @@ NO_DISCARD c_abstract_http_error_t
 transport_factory_init_client(struct HttpClient *client) {
   c_abstract_http_error_t err;
 
-  if (!client) {
+  if (!client || client->transport != NULL) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
-
-  client->thread_pool = NULL;
-  client->loop = NULL;
 
 #if defined(C_ABSTRACT_HTTP_USE_PICOQUIC)
   err = http_picoquic_context_init(&client->transport);
@@ -306,7 +303,12 @@ transport_factory_init_client(struct HttpClient *client) {
 NO_DISCARD c_abstract_http_error_t
 transport_factory_cleanup_client(struct HttpClient *client) {
   struct HttpTransportContext *t;
-  if (!client || !client->transport) {
+  if (!client) {
+    return C_ABSTRACT_HTTP_SUCCESS;
+  }
+  client->send = NULL;
+  client->send_multi = NULL;
+  if (!client->transport) {
     return C_ABSTRACT_HTTP_SUCCESS;
   }
   t = client->transport;

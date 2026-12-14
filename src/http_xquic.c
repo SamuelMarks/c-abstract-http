@@ -474,48 +474,46 @@ xq_serialize_request(const struct HttpTransportContext *ctx,
                      const char *host, const char *path,
                      struct xq_h3_buf *out_stream) {
   struct xq_h3_buf hdr_payload;
-  struct xq_h3_buf body_payload;
+  struct xq_h3_buf cbuf;
+  char *auth_hdr = NULL;
+  char clen_buf[32];
+  char nul = '\0';
   const char *method_s = NULL;
   uint8_t prefix[2];
   size_t i;
   int has_ua = 0;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   memset(&hdr_payload, 0, sizeof(hdr_payload));
-  memset(&body_payload, 0, sizeof(body_payload));
+  memset(&cbuf, 0, sizeof(cbuf));
 
   rc = xq_method_str(req->method, &method_s);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
 
   prefix[0] = 0x00;
   prefix[1] = 0x00;
   rc = xq_buf_append(&hdr_payload, prefix, 2);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
 
   rc = xq_write_qpack_field(&hdr_payload, ":method", method_s);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = xq_write_qpack_field(&hdr_payload, ":scheme", scheme);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = xq_write_qpack_field(&hdr_payload, ":authority", host);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = xq_write_qpack_field(&hdr_payload, ":path", path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
 
   for (i = 0; i < req->headers.count; ++i) {
@@ -525,8 +523,7 @@ xq_serialize_request(const struct HttpTransportContext *ctx,
     rc = xq_write_qpack_field(&hdr_payload, req->headers.headers[i].key,
                               req->headers.headers[i].value);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -534,127 +531,101 @@ xq_serialize_request(const struct HttpTransportContext *ctx,
     rc = xq_write_qpack_field(&hdr_payload, "user-agent",
                               ctx->config.user_agent);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
   }
-  {
-    char clen_buf[32];
-    if (math_c_abstract_http_format_clen(req, clen_buf)) {
-      rc = xq_write_qpack_field(&hdr_payload, "content-length", clen_buf);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(hdr_payload.data);
-        return rc;
-      }
+  if (math_c_abstract_http_format_clen(req, clen_buf)) {
+    rc = xq_write_qpack_field(&hdr_payload, "content-length", clen_buf);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup;
     }
   }
 
   if (ctx->proxy_host) {
     rc = xq_write_qpack_field(&hdr_payload, "x-masque-target", host);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
     if (ctx->config.proxy_username) {
-      char *auth_hdr = NULL;
       rc = xq_build_proxy_auth(ctx->config.proxy_username,
                                ctx->config.proxy_password, &auth_hdr);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
       rc = xq_write_qpack_field(&hdr_payload, "proxy-authorization", auth_hdr);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(auth_hdr);
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
-      free(auth_hdr);
     }
   }
 
   if (ctx->config.cookie_jar && ctx->config.cookie_jar->count > 0) {
-    struct xq_h3_buf cbuf;
-    char nul = '\0';
-    memset(&cbuf, 0, sizeof(cbuf));
     for (i = 0; i < ctx->config.cookie_jar->count; ++i) {
       if (i > 0) {
         rc = xq_buf_append(&cbuf, "; ", 2);
         if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-          free(cbuf.data);
-          free(hdr_payload.data);
-          return rc;
+          goto cleanup;
         }
       }
       rc = xq_buf_append(&cbuf, ctx->config.cookie_jar->cookies[i].name,
                          strlen(ctx->config.cookie_jar->cookies[i].name));
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(cbuf.data);
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
       rc = xq_buf_append(&cbuf, "=", 1);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(cbuf.data);
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
       rc = xq_buf_append(&cbuf, ctx->config.cookie_jar->cookies[i].value,
                          strlen(ctx->config.cookie_jar->cookies[i].value));
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(cbuf.data);
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
     }
     rc = xq_buf_append(&cbuf, &nul, 1);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(cbuf.data);
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
     rc = xq_write_qpack_field(&hdr_payload, "cookie", (const char *)cbuf.data);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(cbuf.data);
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
-    free(cbuf.data);
   }
 
   rc = xq_write_varint(out_stream, 0x01U);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = xq_write_varint(out_stream, hdr_payload.len);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = xq_buf_append(out_stream, hdr_payload.data, hdr_payload.len);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
-  free(hdr_payload.data);
 
   if (!req->read_chunk && req->body && req->body_len > 0) {
     rc = xq_write_varint(out_stream, 0x00U);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
     rc = xq_write_varint(out_stream, req->body_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
     rc = xq_buf_append(out_stream, req->body, req->body_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
   }
-  (void)body_payload;
-  return C_ABSTRACT_HTTP_SUCCESS;
+  rc = C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  free(auth_hdr);
+  free(cbuf.data);
+  free(hdr_payload.data);
+  return rc;
 }
 
 /**
@@ -1039,10 +1010,11 @@ http_xquic_context_free(struct HttpTransportContext *ctx) {
     ctx->proxy_host = NULL;
     {
       c_abstract_http_error_t rch = http_config_free(&ctx->config);
-      free(ctx);
       if (rch != C_ABSTRACT_HTTP_SUCCESS) {
+        free(ctx);
         return rch;
       }
+      free(ctx);
     }
   }
   return C_ABSTRACT_HTTP_SUCCESS;
@@ -1272,6 +1244,8 @@ xq_fallback_tcp(const struct HttpConfig *cfg, const struct HttpRequest *eff_req,
   return xq_raw_ctx_cleanup(raw_ctx, res, C_ABSTRACT_HTTP_SUCCESS);
 }
 
+#if defined(C_ABSTRACT_HTTP_TEST_OOM) &&                                       \
+    !defined(C_ABSTRACT_HTTP_HAVE_REAL_XQUIC)
 /**
  * @brief Submit serialized HTTP/3 HEADERS and incremental `read_chunk` DATA
  * frames onto an xquic stream without heap pre-buffering.
@@ -1322,6 +1296,7 @@ xq_submit_stream_frames(xqc_stream_t *stream, const struct HttpRequest *req,
     }
   }
 }
+#endif
 
 /**
  * @brief Execute a single HTTP/3 transaction over Alibaba xquic UDP QUIC.
@@ -1343,48 +1318,51 @@ xq_send_quic_once(struct HttpTransportContext *ctx,
   struct xq_h3_buf rx_stream;
   xqc_conn_settings_t conn_settings;
   xqc_conn_ssl_config_t conn_ssl_config;
+#if defined(C_ABSTRACT_HTTP_TEST_OOM) &&                                       \
+    !defined(C_ABSTRACT_HTTP_HAVE_REAL_XQUIC)
   xqc_connection_t *conn = NULL;
+#else
+  struct addrinfo hints;
+  struct addrinfo *ai = NULL;
+  struct sockaddr_storage local_ss;
+  socklen_t local_len = (socklen_t)sizeof(local_ss);
+  char port_str[16];
+  int sfd = -1;
+  const xqc_cid_t *cid = NULL;
+  long elapsed = 0;
+  long budget;
+#endif
   xqc_stream_t *stream = NULL;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+
+  memset(&tx_stream, 0, sizeof(tx_stream));
+  memset(&rx_stream, 0, sizeof(rx_stream));
 
   rc = xq_parse_url(req->url, &scheme, &host, &port, &path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
   rc = c_abstract_http_h3_verify_peer_tls(&ctx->config, scheme, host);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(scheme);
-    free(host);
-    free(path);
-    return rc;
+    goto cleanup;
   }
 
-  memset(&tx_stream, 0, sizeof(tx_stream));
   rc = xq_serialize_request(ctx, req, scheme, host, path, &tx_stream);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(scheme);
-    free(path);
-    free(host);
-    free(tx_stream.data);
-    return rc;
+    goto cleanup;
   }
-  free(scheme);
-  free(path);
 
   *res = (struct HttpResponse *)calloc(1, sizeof(**res));
   if (!*res) {
-    free(host);
-    free(tx_stream.data);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
   rc = http_response_init(*res);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     free(*res);
     *res = NULL;
-    free(host);
-    free(tx_stream.data);
-    return rc;
+    goto cleanup;
   }
 
   memset(&conn_settings, 0, sizeof(conn_settings));
@@ -1396,217 +1374,182 @@ xq_send_quic_once(struct HttpTransportContext *ctx,
   conn_host = ctx->proxy_host ? ctx->proxy_host : host;
   conn_port = ctx->proxy_host ? ctx->proxy_port : port;
 
-  memset(&rx_stream, 0, sizeof(rx_stream));
 #if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
     defined(C_ABSTRACT_HTTP_HAVE_REAL_XQUIC)
-  {
-    struct addrinfo hints;
-    struct addrinfo *ai = NULL;
-    struct sockaddr_storage local_ss;
-    socklen_t local_len = (socklen_t)sizeof(local_ss);
-    char port_str[16];
-    int sfd;
-    const xqc_cid_t *cid;
-    long elapsed = 0;
-    long budget = ctx->config.timeout_ms > 0 ? ctx->config.timeout_ms : 15000L;
-
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
+  budget = ctx->config.timeout_ms > 0 ? ctx->config.timeout_ms : 15000L;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_DGRAM;
 #if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
-    sprintf_s(port_str, sizeof(port_str), "%d", conn_port);
+  sprintf_s(port_str, sizeof(port_str), "%d", conn_port);
 #else
-    c89stringutils_snprintf(port_str, sizeof(port_str), "%d", conn_port);
+  c89stringutils_snprintf(port_str, sizeof(port_str), "%d", conn_port);
 #endif
-    if (getaddrinfo(conn_host, port_str, &hints, &ai) != 0 || !ai) {
-      free(host);
-      free(tx_stream.data);
-      return xq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_HOSTUNREACH);
-    }
-    sfd = (int)socket(ai->ai_family, SOCK_DGRAM, 0);
-    if (sfd < 0) {
-      freeaddrinfo(ai);
-      free(host);
-      free(tx_stream.data);
-      return xq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_IO);
-    }
-    memset(&local_ss, 0, sizeof(local_ss));
-    local_ss.ss_family = ai->ai_family;
-    if (bind(sfd, (struct sockaddr *)&local_ss, (socklen_t)ai->ai_addrlen) !=
-            0 ||
-        getsockname(sfd, (struct sockaddr *)&local_ss, &local_len) != 0) {
-#if defined(_WIN32)
-      closesocket(sfd);
-#else
-      close(sfd);
-#endif
-      freeaddrinfo(ai);
-      free(host);
-      free(tx_stream.data);
-      return xq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_IO);
-    }
+  if (getaddrinfo(conn_host, port_str, &hints, &ai) != 0 || !ai) {
+    rc = C_ABSTRACT_HTTP_ERR_HOSTUNREACH;
+    goto cleanup;
+  }
+  sfd = (int)socket(ai->ai_family, SOCK_DGRAM, 0);
+  if (sfd < 0) {
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
+  memset(&local_ss, 0, sizeof(local_ss));
+  local_ss.ss_family = ai->ai_family;
+  if (bind(sfd, (struct sockaddr *)&local_ss, (socklen_t)ai->ai_addrlen) != 0 ||
+      getsockname(sfd, (struct sockaddr *)&local_ss, &local_len) != 0) {
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
 
-    ctx->udp_fd = sfd;
-    ctx->active_rx = &rx_stream;
-    ctx->active_fin = 0;
-    ctx->active_err = C_ABSTRACT_HTTP_SUCCESS;
-    ctx->active_tx = tx_stream.data;
-    ctx->active_tx_len = tx_stream.len;
-    ctx->active_tx_sent = 0;
+  ctx->udp_fd = sfd;
+  ctx->active_rx = &rx_stream;
+  ctx->active_fin = 0;
+  ctx->active_err = C_ABSTRACT_HTTP_SUCCESS;
+  ctx->active_tx = tx_stream.data;
+  ctx->active_tx_len = tx_stream.len;
+  ctx->active_tx_sent = 0;
 
-    cid = xqc_connect(ctx->engine, &conn_settings, NULL, 0, conn_host, 0,
-                      &conn_ssl_config, ai->ai_addr, (socklen_t)ai->ai_addrlen,
-                      "h3", ctx);
-    free(host);
-    if (!cid) {
-      ctx->udp_fd = -1;
-      ctx->active_rx = NULL;
-#if defined(_WIN32)
-      closesocket(sfd);
-#else
-      close(sfd);
-#endif
-      freeaddrinfo(ai);
-      free(tx_stream.data);
-      return xq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_CONNREFUSED);
-    }
-    stream = xqc_stream_create(ctx->engine, cid, NULL, ctx);
-    if (!stream) {
-      int close_rc = (int)xqc_conn_close(ctx->engine, cid);
-      if (close_rc != 0) {
-        LOG_DEBUG("http_xquic_send: xqc_conn_close returned %d", close_rc);
-      }
-      ctx->udp_fd = -1;
-      ctx->active_rx = NULL;
-#if defined(_WIN32)
-      closesocket(sfd);
-#else
-      close(sfd);
-#endif
-      freeaddrinfo(ai);
-      free(tx_stream.data);
-      return xq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_IO);
-    }
-    xqc_engine_main_logic(ctx->engine);
+  cid = xqc_connect(ctx->engine, &conn_settings, NULL, 0, conn_host, 0,
+                    &conn_ssl_config, ai->ai_addr, (socklen_t)ai->ai_addrlen,
+                    "h3", ctx);
+  if (!cid) {
+    rc = C_ABSTRACT_HTTP_ERR_CONNREFUSED;
+    goto cleanup;
+  }
+  stream = xqc_stream_create(ctx->engine, cid, NULL, ctx);
+  if (!stream) {
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
+  xqc_engine_main_logic(ctx->engine);
 
-    while (!ctx->active_fin && ctx->active_err == C_ABSTRACT_HTTP_SUCCESS &&
-           elapsed < budget) {
-      fd_set rfds;
-      struct timeval tv;
-      int sel;
-      FD_ZERO(&rfds);
-      FD_SET(sfd, &rfds);
-      tv.tv_sec = 0;
-      tv.tv_usec = 50000;
-      sel = select(sfd + 1, &rfds, NULL, NULL, &tv);
-      if (sel > 0 && FD_ISSET(sfd, &rfds)) {
-        unsigned char rbuf[1500];
-        struct sockaddr_storage peer_from;
-        socklen_t from_len = (socklen_t)sizeof(peer_from);
-        long nr = (long)recvfrom(sfd, (char *)rbuf, sizeof(rbuf), 0,
-                                 (struct sockaddr *)&peer_from, &from_len);
-        if (nr > 0) {
-          int proc_rc = (int)xqc_engine_packet_process(
-              ctx->engine, rbuf, (size_t)nr, (struct sockaddr *)&local_ss,
-              local_len, (struct sockaddr *)&peer_from, from_len,
-              (xqc_usec_t)(elapsed * 1000L), ctx);
-          if (proc_rc != 0) {
-            LOG_DEBUG("http_xquic_send: packet_process returned %d", proc_rc);
-          }
+  while (!ctx->active_fin && ctx->active_err == C_ABSTRACT_HTTP_SUCCESS &&
+         elapsed < budget) {
+    fd_set rfds;
+    struct timeval tv;
+    int sel;
+    FD_ZERO(&rfds);
+    FD_SET(sfd, &rfds);
+    tv.tv_sec = 0;
+    tv.tv_usec = 50000;
+    sel = select(sfd + 1, &rfds, NULL, NULL, &tv);
+    if (sel > 0 && FD_ISSET(sfd, &rfds)) {
+      unsigned char rbuf[1500];
+      struct sockaddr_storage peer_from;
+      socklen_t from_len = (socklen_t)sizeof(peer_from);
+      long nr = (long)recvfrom(sfd, (char *)rbuf, sizeof(rbuf), 0,
+                               (struct sockaddr *)&peer_from, &from_len);
+      if (nr > 0) {
+        int proc_rc = (int)xqc_engine_packet_process(
+            ctx->engine, rbuf, (size_t)nr, (struct sockaddr *)&local_ss,
+            local_len, (struct sockaddr *)&peer_from, from_len,
+            (xqc_usec_t)(elapsed * 1000L), ctx);
+        if (proc_rc != 0) {
+          LOG_DEBUG("http_xquic_send: packet_process returned %d", proc_rc);
         }
-      } else {
-        elapsed += 50L;
       }
-      xqc_engine_main_logic(ctx->engine);
-    }
-
-    free(tx_stream.data);
-    xqc_stream_close(stream);
-    {
-      int close_rc = (int)xqc_conn_close(ctx->engine, cid);
-      if (close_rc != 0) {
-        LOG_DEBUG("http_xquic_send: xqc_conn_close returned %d", close_rc);
-      }
+    } else {
+      elapsed += 50L;
     }
     xqc_engine_main_logic(ctx->engine);
-    ctx->udp_fd = -1;
-    ctx->active_rx = NULL;
-#if defined(_WIN32)
-    closesocket(sfd);
-#else
-    close(sfd);
-#endif
-    freeaddrinfo(ai);
-    if (ctx->active_err != C_ABSTRACT_HTTP_SUCCESS) {
-      free(rx_stream.data);
-      return xq_cleanup_failed_res(res, ctx->active_err);
-    }
-    if (!ctx->active_fin) {
-      free(rx_stream.data);
-      return xq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_TIMEOUT);
-    }
+  }
+
+  if (ctx->active_err != C_ABSTRACT_HTTP_SUCCESS) {
+    rc = ctx->active_err;
+    goto cleanup;
+  }
+  if (!ctx->active_fin) {
+    rc = C_ABSTRACT_HTTP_ERR_TIMEOUT;
+    goto cleanup;
   }
 #else
-  (void)conn;
   conn = xqc_connect(ctx->engine, &conn_settings, NULL, 0, conn_host, 0,
                      &conn_ssl_config, NULL, (size_t)conn_port, "h3");
-  free(host);
   if (!conn) {
-    free(tx_stream.data);
-    return xq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_CONNREFUSED);
+    rc = C_ABSTRACT_HTTP_ERR_CONNREFUSED;
+    goto cleanup;
   }
 
   stream = xqc_stream_create(ctx->engine, conn, NULL);
   if (!stream) {
-    xqc_conn_close(ctx->engine, conn);
-    free(tx_stream.data);
-    return xq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_IO);
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
 
   rc = xq_submit_stream_frames(stream, req, tx_stream.data, tx_stream.len);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(tx_stream.data);
-    xqc_stream_close(stream);
-    xqc_conn_close(ctx->engine, conn);
-    return xq_cleanup_failed_res(res, rc);
+    goto cleanup;
   }
-  free(tx_stream.data);
 
   for (;;) {
     unsigned char rbuf[1024];
     uint8_t fin = 0;
     xqc_ssize_t n = xqc_stream_recv(stream, rbuf, sizeof(rbuf), &fin);
     if (n < 0) {
-      free(rx_stream.data);
-      xqc_stream_close(stream);
-      xqc_conn_close(ctx->engine, conn);
-      return xq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_IO);
+      rc = C_ABSTRACT_HTTP_ERR_IO;
+      goto cleanup;
     }
     if (n > 0) {
       rc = xq_buf_append(&rx_stream, rbuf, (size_t)n);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(rx_stream.data);
-        xqc_stream_close(stream);
-        xqc_conn_close(ctx->engine, conn);
-        return xq_cleanup_failed_res(res, rc);
+        goto cleanup;
       }
     }
     if (fin) {
       break;
     }
   }
-
-  xqc_stream_close(stream);
-  xqc_conn_close(ctx->engine, conn);
 #endif
 
   rc = xq_decode_response(ctx, req, rx_stream.data, rx_stream.len, *res);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(rx_stream.data);
+    goto cleanup;
+  }
+
+cleanup:;
+#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
+    defined(C_ABSTRACT_HTTP_HAVE_REAL_XQUIC)
+  if (stream) {
+    xqc_stream_close(stream);
+  }
+  if (cid) {
+    int close_rc = (int)xqc_conn_close(ctx->engine, cid);
+    if (close_rc != 0) {
+      LOG_DEBUG("http_xquic_send: xqc_conn_close returned %d", close_rc);
+    }
+    xqc_engine_main_logic(ctx->engine);
+  }
+  ctx->udp_fd = -1;
+  ctx->active_rx = NULL;
+  ctx->active_tx = NULL;
+  ctx->active_tx_len = 0;
+  if (sfd >= 0) {
+#if defined(_WIN32)
+    closesocket(sfd);
+#else
+    close(sfd);
+#endif
+  }
+  if (ai) {
+    freeaddrinfo(ai);
+  }
+#else
+  if (stream) {
+    xqc_stream_close(stream);
+  }
+  if (conn) {
+    xqc_conn_close(ctx->engine, conn);
+  }
+#endif
+  free(scheme);
+  free(host);
+  free(path);
+  free(tx_stream.data);
+  free(rx_stream.data);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     return xq_cleanup_failed_res(res, rc);
   }
-  free(rx_stream.data);
-
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -1665,6 +1608,7 @@ http_xquic_send(struct HttpTransportContext *ctx, const struct HttpRequest *req,
   if (!ctx || !req || !res) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
+  *res = NULL;
   if (!ctx->engine) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }

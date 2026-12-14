@@ -283,6 +283,8 @@ ABSTRACT_HTTP_DECL_MOCK_INT_VAR(cond_init_fail)
 ABSTRACT_HTTP_DECL_MOCK_INT_VAR(queue_malloc_fail)
 ABSTRACT_HTTP_DECL_MOCK_INT_VAR(parser_destroy_fail)
 ABSTRACT_HTTP_DECL_MOCK_INT_VAR(http_types_strdup_fail)
+ABSTRACT_HTTP_DECL_MOCK_INT_VAR(cfs_fail)
+ABSTRACT_HTTP_DECL_MOCK_INT_VAR(cfs_fail_errc)
 
 extern const char *g_mock_recv_data;
 NO_DISCARD c_abstract_http_error_t

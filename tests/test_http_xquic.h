@@ -227,7 +227,9 @@ TEST test_http_xquic_h3_loopback_and_branches(void) {
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_xquic_context_init(&no_eng));
     g_mock_xquic_engine_present = 0;
     req.url = (char *)"https://example.com";
+    res = (struct HttpResponse *)(size_t)1;
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_xquic_send(no_eng, &req, &res));
+    ASSERT(res == NULL);
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_xquic_context_free(no_eng));
   }
 #endif
@@ -669,6 +671,14 @@ TEST test_http_xquic_fallback_proxy_and_parts(void) {
   ASSERT(http_xquic_send(ctx, &req, &res) != C_ABSTRACT_HTTP_SUCCESS);
   g_mock_alloc_fail = 0;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_xquic_send(ctx, &req, &res));
+  {
+    char *saved_url = req.url;
+    req.url = (char *)"not-a-valid-url";
+    res = (struct HttpResponse *)(size_t)1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_xquic_send(ctx, &req, &res));
+    ASSERT(res == NULL);
+    req.url = saved_url;
+  }
   g_mock_headers_free_fail = 0;
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
 

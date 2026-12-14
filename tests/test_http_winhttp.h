@@ -700,6 +700,14 @@ TEST test_winhttp_send_multi(void) {
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
             http_winhttp_send_multi(ctx, loop, &multi, NULL));
 
+  /* Empty multi batch with NULL loop and active loop */
+  multi.count = 0;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            http_winhttp_send_multi(ctx, NULL, &multi, futures));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            http_winhttp_send_multi(ctx, loop, &multi, futures));
+  multi.count = 1;
+
   rc = http_winhttp_send_multi(ctx, loop, &multi, futures);
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, rc);
 
@@ -713,15 +721,25 @@ TEST test_winhttp_send_multi(void) {
   }
 #endif
 
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_future_free(&f1));
+  memset(&f1, 0, sizeof(f1));
+
 #if !defined(_WIN32)
   g_mock_winhttp_queue_work_item_fail = 1;
   rc = http_winhttp_send_multi(ctx, loop, &multi, futures);
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
+  ASSERT_EQ(1, f1.is_ready);
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, f1.error_code);
+  ASSERT(f1.response == NULL);
   g_mock_winhttp_queue_work_item_fail = 0;
 
+  memset(&f1, 0, sizeof(f1));
   g_mock_alloc_fail = 1;
   rc = http_winhttp_send_multi(ctx, loop, &multi, futures);
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, rc);
+  ASSERT_EQ(1, f1.is_ready);
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, f1.error_code);
+  ASSERT(f1.response == NULL);
   g_mock_alloc_fail = 0;
 #endif
 
@@ -848,11 +866,20 @@ TEST test_winhttp_send_mock_failures(void) {
   g_mock_winhttp_read_data_fail = 0;
   g_mock_winhttp_read_chunks = 0;
 
-  /* totalBody realloc fail */
+  /* totalBody realloc fail (chunk 1 and chunk 2 without double-free) */
   g_mock_winhttp_read_chunks = 1;
   g_mock_winhttp_total_body_realloc_fail = 1;
   rc = http_winhttp_send(ctx, &req, &res);
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, rc);
+  ASSERT(res == NULL);
+  g_mock_winhttp_total_body_realloc_fail = 0;
+  g_mock_winhttp_read_chunks = 0;
+
+  g_mock_winhttp_read_chunks = 2;
+  g_mock_winhttp_total_body_realloc_fail = 2;
+  rc = http_winhttp_send(ctx, &req, &res);
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, rc);
+  ASSERT(res == NULL);
   g_mock_winhttp_total_body_realloc_fail = 0;
   g_mock_winhttp_read_chunks = 0;
 
@@ -1953,39 +1980,47 @@ TEST test_winhttp_tls_ca_mtls_and_spki_pinning(void) {
   struct HttpFuture *futs[1];
   FILE *fp = NULL;
 
-  fp = fopen(ca_file, "wb");
+#if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
+#define CAH_WINHTTP_TEST_FOPEN_WB(out_fp, path) fopen_s(&(out_fp), (path), "wb")
+#else
+#define CAH_WINHTTP_TEST_FOPEN_WB(out_fp, path) ((out_fp) = fopen((path), "wb"))
+#endif
+
+  CAH_WINHTTP_TEST_FOPEN_WB(fp, ca_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_other_cert),
             fwrite(k_other_cert, 1, sizeof(k_other_cert), fp));
   fclose(fp);
 
-  fp = fopen(cert_file, "wb");
+  CAH_WINHTTP_TEST_FOPEN_WB(fp, cert_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_srv_cert), fwrite(k_srv_cert, 1, sizeof(k_srv_cert), fp));
   fclose(fp);
 
-  fp = fopen(key_file, "wb");
+  CAH_WINHTTP_TEST_FOPEN_WB(fp, key_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_srv_cert), fwrite(k_srv_cert, 1, sizeof(k_srv_cert), fp));
   fclose(fp);
 
-  fp = fopen(pfx_file, "wb");
+  CAH_WINHTTP_TEST_FOPEN_WB(fp, pfx_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_pfx_valid),
             fwrite(k_pfx_valid, 1, sizeof(k_pfx_valid), fp));
   fclose(fp);
 
-  fp = fopen(pfx_empty_file, "wb");
+  CAH_WINHTTP_TEST_FOPEN_WB(fp, pfx_empty_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_pfx_empty),
             fwrite(k_pfx_empty, 1, sizeof(k_pfx_empty), fp));
   fclose(fp);
 
-  fp = fopen(bad_file, "wb");
+  CAH_WINHTTP_TEST_FOPEN_WB(fp, bad_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_bad_bytes),
             fwrite(k_bad_bytes, 1, sizeof(k_bad_bytes), fp));
   fclose(fp);
+
+#undef CAH_WINHTTP_TEST_FOPEN_WB
 
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_winhttp_context_init(&ctx));
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_init(&cfg));
@@ -2167,12 +2202,44 @@ TEST test_winhttp_tls_ca_mtls_and_spki_pinning(void) {
     }
   }
 
+  /* Rollback in cleanup: of winhttp_apply_tls_materials & release_tls_fail */
+  {
+    struct HttpTransportContext *ctx_rb = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_winhttp_context_init(&ctx_rb));
+    cfg.ca_path = (char *)ca_file;
+    cfg.client_cert_path = (char *)"nonexistent_rb_cli.der";
+    cfg.client_key_path = (char *)key_file;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_ACCES,
+              http_winhttp_config_apply(ctx_rb, &cfg));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_test_winhttp_wincrypt_fault(6, -2));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_winhttp_config_apply(ctx_rb, &cfg));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_test_winhttp_wincrypt_fault(6, 0));
+
+    cfg.client_cert_path = (char *)cert_file;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_winhttp_config_apply(ctx_rb, &cfg));
+    g_mock_config_free_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_winhttp_context_free(ctx_rb));
+    g_mock_config_free_fail = 0;
+  }
+
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
             c_abstract_http_test_winhttp_wincrypt_fault(6, 1));
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_winhttp_config_apply(ctx, &cfg));
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_winhttp_context_free(ctx));
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
             c_abstract_http_test_winhttp_wincrypt_fault(6, 0));
+
+  /* Context free with NULL hSession handle */
+  {
+    struct HttpTransportContext *ctx_null_sess = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_winhttp_context_init(&ctx_null_sess));
+    *(void **)ctx_null_sess = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_winhttp_context_free(ctx_null_sess));
+  }
 
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&multi));
   req.url = NULL;

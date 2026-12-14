@@ -1116,6 +1116,135 @@ TEST test_process_serialize_step_failures(void) {
 
   PASS();
 }
+
+TEST test_process_deserialize_cleanup_and_overflow(void) {
+  struct HttpRequest req;
+  struct HttpResponse res;
+  char *buf = NULL;
+  size_t len = 0;
+  size_t max_sz = (size_t)-1;
+  void *dummy_proc = NULL;
+  int exit_code = 42;
+
+  memset(&req, 0, sizeof(req));
+  memset(&res, 0, sizeof(res));
+
+  /* 1. http_request_init / http_response_init failure at deserialize entry */
+  g_mock_headers_init_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+            abstract_http_ipc_deserialize_request("x", 1, &req));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+            abstract_http_ipc_deserialize_response("x", 1, &res));
+  g_mock_headers_init_fail = 0;
+
+  /* 2. Free-error percolation inside deserialize cleanup: */
+  g_mock_headers_free_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+            abstract_http_ipc_deserialize_request("x", 1, &req));
+  g_mock_headers_free_fail = 0;
+
+  g_mock_response_free_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+            abstract_http_ipc_deserialize_response("x", 1, &res));
+  g_mock_response_free_fail = 0;
+
+  /* 3. Overflow-safe (size_t)-1 string length & body_len + full cleanup */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+  req.method = HTTP_POST;
+  req.url = "http://127.0.0.1/test";
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            http_headers_add(&req.headers, "X-Test", "1"));
+  req.body = "abcd";
+  req.body_len = 4;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_ipc_serialize_request(&req, &buf, &len));
+  req.url = NULL;
+  req.body = NULL;
+  req.body_len = 0;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+
+  /* Corrupt body_len to (size_t)-1 after url + headers were parsed */
+  memcpy(buf + len - 4 - sizeof(size_t), &max_sz, sizeof(size_t));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            abstract_http_ipc_deserialize_request(buf, len, &req));
+  ASSERT_EQ(NULL, req.url);
+  ASSERT_EQ(NULL, req.headers.headers);
+  ASSERT_EQ(0U, req.body_len);
+
+  /* Corrupt url string length to (size_t)-1 */
+  memcpy(buf + sizeof(int), &max_sz, sizeof(size_t));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            abstract_http_ipc_deserialize_request(buf, len, &req));
+  free(buf);
+  buf = NULL;
+
+  /* Same overflow-safe body_len test for response with allocated headers */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_init(&res));
+  res.status_code = 201;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            http_headers_add(&res.headers, "X-Res", "ok"));
+  res.body = "abcd";
+  res.body_len = 4;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_ipc_serialize_response(&res, &buf, &len));
+  res.body = NULL;
+  res.body_len = 0;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(&res));
+
+  memcpy(buf + len - 4 - sizeof(size_t), &max_sz, sizeof(size_t));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            abstract_http_ipc_deserialize_response(buf, len, &res));
+  ASSERT_EQ(NULL, res.headers.headers);
+  ASSERT_EQ(0U, res.body_len);
+  free(buf);
+  buf = NULL;
+
+  /* 4. Round-trip serialize + deserialize when body == NULL & body_len > 0 */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+  req.method = HTTP_POST;
+  req.body = NULL;
+  req.body_len = 100;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_ipc_serialize_request(&req, &buf, &len));
+  req.body_len = 0;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_ipc_deserialize_request(buf, len, &req));
+  ASSERT_EQ(NULL, req.body);
+  ASSERT_EQ(0U, req.body_len);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+  free(buf);
+  buf = NULL;
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_init(&res));
+  res.status_code = 204;
+  res.body = NULL;
+  res.body_len = 100;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_ipc_serialize_response(&res, &buf, &len));
+  res.body_len = 0;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(&res));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_ipc_deserialize_response(buf, len, &res));
+  ASSERT_EQ(NULL, res.body);
+  ASSERT_EQ(0U, res.body_len);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(&res));
+  free(buf);
+  buf = NULL;
+
+  /* 5. waitpid < 0 with non-NULL exit_code sets *exit_code = -1 */
+  dummy_proc = malloc(64);
+  ASSERT(dummy_proc != NULL);
+  memset(dummy_proc, 0, 64);
+  g_mock_waitpid_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_process_wait_and_free(
+                (struct AbstractHttpProcess *)dummy_proc, &exit_code));
+  g_mock_waitpid_fail = 0;
+  ASSERT_EQ(-1, exit_code);
+
+  PASS();
+}
 #endif
 
 SUITE(process_suite) {
@@ -1125,6 +1254,7 @@ SUITE(process_suite) {
   RUN_TEST(test_process_serialize_body_len_no_body);
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   RUN_TEST(test_process_serialize_step_failures);
+  RUN_TEST(test_process_deserialize_cleanup_and_overflow);
   RUN_TEST(test_process_write_partial);
 #endif
   RUN_TEST(test_process_null_header_keys);

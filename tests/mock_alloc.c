@@ -338,6 +338,8 @@ ABSTRACT_HTTP_DEF_MOCK_INT_VAR(cond_init_fail, 0)
 ABSTRACT_HTTP_DEF_MOCK_INT_VAR(queue_malloc_fail, 0)
 ABSTRACT_HTTP_DEF_MOCK_INT_VAR(parser_destroy_fail, 0)
 ABSTRACT_HTTP_DEF_MOCK_INT_VAR(http_types_strdup_fail, 0)
+ABSTRACT_HTTP_DEF_MOCK_INT_VAR(cfs_fail, 0)
+ABSTRACT_HTTP_DEF_MOCK_INT_VAR(cfs_fail_errc, 0)
 
 const char *g_mock_recv_data = NULL;
 const unsigned char *g_mock_recv_bin = NULL;

@@ -81,6 +81,14 @@ struct msh3_req_ctx {
   c_abstract_http_error_t error_code;
 };
 
+/** @brief Retained heap buffer node for zero-copy `MsH3RequestSend` chunks */
+struct msh3_tx_chunk {
+  /** @brief Next chunk node in singly linked list */
+  struct msh3_tx_chunk *next;
+  /** @brief Payload bytes (`malloc(sizeof(*node) + nread)`) */
+  unsigned char data[1];
+};
+
 /** @brief In-flight multiplexed MsH3 stream slot */
 struct msh3_multi_slot {
   /** @brief MsH3 connection handle */
@@ -101,6 +109,8 @@ struct msh3_multi_slot {
   MSH3_HEADER *hdrs;
   /** @brief Allocated Cookie header value buffer */
   char *cookie_buf;
+  /** @brief Retained heap-allocated streaming upload chunks */
+  struct msh3_tx_chunk *tx_chunks;
   /** @brief Formatted content-length header buffer for streaming uploads */
   char clen_buf[32];
   /** @brief Temporary flattened multipart request copy */
@@ -162,13 +172,24 @@ NO_DISCARD c_abstract_http_error_t http_msh3_global_init(void) {
   if (g_msh3_init_count++ == 0) {
 #if defined(_WIN32)
     WSADATA wsaData;
-    WSAStartup(MAKEWORD(2, 2), &wsaData);
-#endif
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+      g_msh3_init_count--;
+      rc = C_ABSTRACT_HTTP_ERR_SYSCALL;
+    } else {
+      g_msh3_api = MsH3ApiOpen();
+      if (!g_msh3_api) {
+        WSACleanup();
+        g_msh3_init_count--;
+        rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      }
+    }
+#else
     g_msh3_api = MsH3ApiOpen();
     if (!g_msh3_api) {
       g_msh3_init_count--;
       rc = C_ABSTRACT_HTTP_ERR_NOMEM;
     }
+#endif
   }
   {
     c_abstract_http_error_t u_rc = abstract_http_mutex_unlock(g_msh3_mutex);
@@ -292,7 +313,7 @@ NO_DISCARD c_abstract_http_error_t http_msh3_config_apply(
     struct HttpTransportContext *ctx, const struct HttpConfig *config) {
   MSH3_SETTINGS settings;
   MSH3_CREDENTIAL_CONFIG cred;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   LOG_DEBUG("http_msh3_config_apply: Entering");
   if (!ctx || !config) {
     LOG_DEBUG("http_msh3_config_apply: Error EINVAL");
@@ -363,9 +384,7 @@ NO_DISCARD c_abstract_http_error_t http_msh3_config_apply(
     rc = c_abstract_http_strdup(config->user_agent,
                                 &ctx->base_config.user_agent);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      MsH3ConfigurationClose(ctx->config);
-      ctx->config = NULL;
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -375,9 +394,7 @@ NO_DISCARD c_abstract_http_error_t http_msh3_config_apply(
     rc = c_abstract_http_strdup(config->proxy_username,
                                 &ctx->base_config.proxy_username);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      MsH3ConfigurationClose(ctx->config);
-      ctx->config = NULL;
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -387,9 +404,7 @@ NO_DISCARD c_abstract_http_error_t http_msh3_config_apply(
     rc = c_abstract_http_strdup(config->proxy_password,
                                 &ctx->base_config.proxy_password);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      MsH3ConfigurationClose(ctx->config);
-      ctx->config = NULL;
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -398,9 +413,7 @@ NO_DISCARD c_abstract_http_error_t http_msh3_config_apply(
   if (config->ca_path) {
     rc = c_abstract_http_strdup(config->ca_path, &ctx->base_config.ca_path);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      MsH3ConfigurationClose(ctx->config);
-      ctx->config = NULL;
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -410,9 +423,8 @@ NO_DISCARD c_abstract_http_error_t http_msh3_config_apply(
   if (config->ca_buffer && config->ca_buffer_len > 0) {
     ctx->base_config.ca_buffer = (unsigned char *)malloc(config->ca_buffer_len);
     if (!ctx->base_config.ca_buffer) {
-      MsH3ConfigurationClose(ctx->config);
-      ctx->config = NULL;
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
     }
     memcpy(ctx->base_config.ca_buffer, config->ca_buffer,
            config->ca_buffer_len);
@@ -425,9 +437,7 @@ NO_DISCARD c_abstract_http_error_t http_msh3_config_apply(
     rc = c_abstract_http_strdup(config->client_cert_path,
                                 &ctx->base_config.client_cert_path);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      MsH3ConfigurationClose(ctx->config);
-      ctx->config = NULL;
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -437,9 +447,7 @@ NO_DISCARD c_abstract_http_error_t http_msh3_config_apply(
     rc = c_abstract_http_strdup(config->client_key_path,
                                 &ctx->base_config.client_key_path);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      MsH3ConfigurationClose(ctx->config);
-      ctx->config = NULL;
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -449,9 +457,7 @@ NO_DISCARD c_abstract_http_error_t http_msh3_config_apply(
     rc = c_abstract_http_strdup(config->cert_pin_sha256,
                                 &ctx->base_config.cert_pin_sha256);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      MsH3ConfigurationClose(ctx->config);
-      ctx->config = NULL;
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -469,6 +475,11 @@ NO_DISCARD c_abstract_http_error_t http_msh3_config_apply(
 
   LOG_DEBUG("http_msh3_config_apply: Success");
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  MsH3ConfigurationClose(ctx->config);
+  ctx->config = NULL;
+  return rc;
 }
 
 /**
@@ -1159,11 +1170,14 @@ msh3_build_headers(const struct HttpTransportContext *ctx,
  * @param eff_req Effective HTTP request.
  * @param hdrs Encoded MSH3_HEADER array.
  * @param hdr_count Number of headers in @p hdrs.
+ * @param tx_chunks In/out singly linked list retaining heap-allocated upload
+ * chunks until `MsH3RequestClose` completes.
  * @return C_ABSTRACT_HTTP_SUCCESS or error code.
  */
 NO_DISCARD static c_abstract_http_error_t
 msh3_send_stream_payload(MSH3_REQUEST *mreq, const struct HttpRequest *eff_req,
-                         const MSH3_HEADER *hdrs, size_t hdr_count) {
+                         const MSH3_HEADER *hdrs, size_t hdr_count,
+                         struct msh3_tx_chunk **tx_chunks) {
   c_abstract_http_error_t rc;
 
   if (!eff_req->read_chunk) {
@@ -1184,10 +1198,11 @@ msh3_send_stream_payload(MSH3_REQUEST *mreq, const struct HttpRequest *eff_req,
     return C_ABSTRACT_HTTP_ERR_IO;
   }
   for (;;) {
-    unsigned char chunk[4096];
+    unsigned char scratch[4096];
+    struct msh3_tx_chunk *node;
     size_t nread = 0;
-    rc = eff_req->read_chunk(eff_req->read_chunk_user_data, chunk,
-                             sizeof(chunk), &nread);
+    rc = eff_req->read_chunk(eff_req->read_chunk_user_data, scratch,
+                             sizeof(scratch), &nread);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       return rc;
     }
@@ -1198,8 +1213,15 @@ msh3_send_stream_payload(MSH3_REQUEST *mreq, const struct HttpRequest *eff_req,
       }
       break;
     }
-    if (!MsH3RequestSend(mreq, MSH3_REQUEST_SEND_FLAG_NONE, NULL, 0, chunk,
-                         (uint32_t)nread, NULL)) {
+    node = (struct msh3_tx_chunk *)malloc(sizeof(*node) + nread);
+    if (!node) {
+      return C_ABSTRACT_HTTP_ERR_NOMEM;
+    }
+    memcpy(node->data, scratch, nread);
+    node->next = *tx_chunks;
+    *tx_chunks = node;
+    if (!MsH3RequestSend(mreq, MSH3_REQUEST_SEND_FLAG_NONE, NULL, 0, node->data,
+                         (uint32_t)nread, node)) {
       return C_ABSTRACT_HTTP_ERR_IO;
     }
   }
@@ -1289,6 +1311,11 @@ msh3_cleanup_failed_res(struct HttpResponse **res,
 NO_DISCARD static c_abstract_http_error_t
 msh3_finalize_slot_buffers(struct msh3_multi_slot *slot, int keep_res,
                            c_abstract_http_error_t status) {
+  while (slot->tx_chunks) {
+    struct msh3_tx_chunk *nxt = slot->tx_chunks->next;
+    free(slot->tx_chunks);
+    slot->tx_chunks = nxt;
+  }
   free(slot->hdrs);
   slot->hdrs = NULL;
   free(slot->cookie_buf);
@@ -1553,7 +1580,8 @@ msh3_open_slot(struct HttpTransportContext *ctx, const struct HttpRequest *req,
     return msh3_close_slot(slot, 0, C_ABSTRACT_HTTP_ERR_NOMEM);
   }
 
-  rc = msh3_send_stream_payload(slot->mreq, eff_req, slot->hdrs, hdr_count);
+  rc = msh3_send_stream_payload(slot->mreq, eff_req, slot->hdrs, hdr_count,
+                                &slot->tx_chunks);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     return msh3_close_slot(slot, 0, rc);
   }

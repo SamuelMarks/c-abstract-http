@@ -6,6 +6,7 @@
 
 /* clang-format off */
 #include "crypto_utils.h"
+#include <c_abstract_http/http_fs.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1499,20 +1500,35 @@ struct cah_gtls_session {
 };
 
 /**
+ * @brief Tear down and free a GnuTLS session while preserving a primary error.
+ * @param s GnuTLS session pointer.
+ * @param primary_rc Primary operation status to return.
+ * @return @p primary_rc.
+ */
+NO_DISCARD static c_abstract_http_error_t
+cah_gtls_close_with_err(struct cah_gtls_session *s,
+                        c_abstract_http_error_t primary_rc) {
+  if (s) {
+    if (s->session) {
+      gnutls_deinit(s->session);
+    }
+    if (s->xcred) {
+      gnutls_certificate_free_credentials(s->xcred);
+    }
+    free(s->cert_pin);
+    free(s);
+  }
+  return primary_rc;
+}
+
+/**
  * @brief Tear down and free a GnuTLS session.
  * @param session GnuTLS session pointer.
  * @return C_ABSTRACT_HTTP_SUCCESS.
  */
 NO_DISCARD static c_abstract_http_error_t cah_gtls_close(void *session) {
-  struct cah_gtls_session *s = (struct cah_gtls_session *)session;
-  if (!s) {
-    return C_ABSTRACT_HTTP_SUCCESS;
-  }
-  gnutls_deinit(s->session);
-  gnutls_certificate_free_credentials(s->xcred);
-  free(s->cert_pin);
-  free(s);
-  return C_ABSTRACT_HTTP_SUCCESS;
+  return cah_gtls_close_with_err((struct cah_gtls_session *)session,
+                                 C_ABSTRACT_HTTP_SUCCESS);
 }
 
 /**
@@ -1528,17 +1544,22 @@ NO_DISCARD static c_abstract_http_error_t
 cah_gtls_open(void *provider_data, int sock_fd, const char *host,
               const struct HttpConfig *config, void **out_session) {
   struct cah_gtls_session *s;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   (void)provider_data;
 
   s = (struct cah_gtls_session *)calloc(1, sizeof(*s));
   if (!s) {
     return C_ABSTRACT_HTTP_ERR_NOMEM;
   }
-  if (gnutls_certificate_allocate_credentials(&s->xcred) < 0 ||
-      gnutls_init(&s->session, GNUTLS_CLIENT) < 0) {
-    free(s);
-    return C_ABSTRACT_HTTP_ERR_IO;
+  if (gnutls_certificate_allocate_credentials(&s->xcred) < 0) {
+    s->xcred = NULL;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
+  if (gnutls_init(&s->session, GNUTLS_CLIENT) < 0) {
+    s->session = NULL;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
   gnutls_set_default_priority(s->session);
   if (config) {
@@ -1546,11 +1567,8 @@ cah_gtls_open(void *provider_data, int sock_fd, const char *host,
     if (config->ca_path) {
       if (gnutls_certificate_set_x509_trust_file(s->xcred, config->ca_path,
                                                  GNUTLS_X509_FMT_PEM) < 0) {
-        c_abstract_http_error_t cl = cah_gtls_close(s);
-        if (cl != C_ABSTRACT_HTTP_SUCCESS) {
-          return cl;
-        }
-        return C_ABSTRACT_HTTP_ERR_ACCES;
+        rc = C_ABSTRACT_HTTP_ERR_ACCES;
+        goto cleanup;
       }
     } else if (config->ca_buffer && config->ca_buffer_len > 0) {
       gnutls_datum_t ca_mem;
@@ -1558,11 +1576,8 @@ cah_gtls_open(void *provider_data, int sock_fd, const char *host,
       ca_mem.size = (unsigned int)config->ca_buffer_len;
       if (gnutls_certificate_set_x509_trust_mem(s->xcred, &ca_mem,
                                                 GNUTLS_X509_FMT_PEM) < 0) {
-        c_abstract_http_error_t cl = cah_gtls_close(s);
-        if (cl != C_ABSTRACT_HTTP_SUCCESS) {
-          return cl;
-        }
-        return C_ABSTRACT_HTTP_ERR_ACCES;
+        rc = C_ABSTRACT_HTTP_ERR_ACCES;
+        goto cleanup;
       }
     } else if (config->verify_peer) {
       if (gnutls_certificate_set_x509_system_trust(s->xcred) < 0) {
@@ -1574,21 +1589,14 @@ cah_gtls_open(void *provider_data, int sock_fd, const char *host,
       if (gnutls_certificate_set_x509_key_file(
               s->xcred, config->client_cert_path, config->client_key_path,
               GNUTLS_X509_FMT_PEM) < 0) {
-        c_abstract_http_error_t cl = cah_gtls_close(s);
-        if (cl != C_ABSTRACT_HTTP_SUCCESS) {
-          return cl;
-        }
-        return C_ABSTRACT_HTTP_ERR_ACCES;
+        rc = C_ABSTRACT_HTTP_ERR_ACCES;
+        goto cleanup;
       }
     }
     if (config->cert_pin_sha256) {
       rc = c_abstract_http_strdup(config->cert_pin_sha256, &s->cert_pin);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        c_abstract_http_error_t cl = cah_gtls_close(s);
-        if (cl != C_ABSTRACT_HTTP_SUCCESS) {
-          return cl;
-        }
-        return rc;
+        goto cleanup;
       }
     }
   }
@@ -1606,6 +1614,9 @@ cah_gtls_open(void *provider_data, int sock_fd, const char *host,
   gnutls_transport_set_int(s->session, sock_fd);
   *out_session = s;
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  return cah_gtls_close_with_err(s, rc);
 }
 
 /**
@@ -1936,17 +1947,20 @@ cah_st_load_mtls(CahStSSLContextRef ssl, const char *cert_path,
   size_t clen = 0;
   unsigned char *kbuf = NULL;
   size_t klen = 0;
+  unsigned char *cder = NULL;
+  size_t cder_len = 0;
+  unsigned char *kder = NULL;
+  size_t kder_len = 0;
   CahStIdentityRef ident = NULL;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   rc = c_abstract_http_read_file_bytes(cert_path, &cbuf, &clen);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
   rc = c_abstract_http_read_file_bytes(key_path, &kbuf, &klen);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(cbuf);
-    return rc;
+    goto cleanup;
   }
 
   {
@@ -1972,10 +1986,6 @@ cah_st_load_mtls(CahStSSLContextRef ssl, const char *cert_path,
   }
 
   if (!ident) {
-    unsigned char *cder = NULL;
-    size_t cder_len = 0;
-    unsigned char *kder = NULL;
-    size_t kder_len = 0;
     const unsigned char *ukey = NULL;
     size_t ukey_len = 0;
     CFDataRef cd;
@@ -1986,33 +1996,24 @@ cah_st_load_mtls(CahStSSLContextRef ssl, const char *cert_path,
 
     rc = c_abstract_http_pem_or_der_decode(cbuf, clen, &cder, &cder_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(cbuf);
-      free(kbuf);
-      return rc;
+      goto cleanup;
     }
-    free(cbuf);
     rc = c_abstract_http_pem_or_der_decode(kbuf, klen, &kder, &kder_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(kbuf);
-      free(cder);
-      return rc;
+      goto cleanup;
     }
-    free(kbuf);
     rc = c_abstract_http_pkcs8_unwrap_key(kder, kder_len, &ukey, &ukey_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(kder);
-      free(cder);
-      return rc;
+      goto cleanup;
     }
     cd = CFDataCreate(kCFAllocatorDefault, cder, (CFIndex)cder_len);
     kd = CFDataCreate(kCFAllocatorDefault, ukey, (CFIndex)ukey_len);
-    free(cder);
-    free(kder);
     cref = SecCertificateCreateWithData(kCFAllocatorDefault, cd);
     CFRelease(cd);
     if (!cref) {
       CFRelease(kd);
-      return C_ABSTRACT_HTTP_ERR_ACCES;
+      rc = C_ABSTRACT_HTTP_ERR_ACCES;
+      goto cleanup;
     }
     kattrs = CFDictionaryCreateMutable(kCFAllocatorDefault, 2,
                                        &kCFTypeDictionaryKeyCallBacks,
@@ -2029,17 +2030,16 @@ cah_st_load_mtls(CahStSSLContextRef ssl, const char *cert_path,
     CFRelease(kd);
     if (!kref) {
       CFRelease(cref);
-      return C_ABSTRACT_HTTP_ERR_ACCES;
+      rc = C_ABSTRACT_HTTP_ERR_ACCES;
+      goto cleanup;
     }
     ident = SecIdentityCreate(kCFAllocatorDefault, cref, kref);
     CFRelease(kref);
     CFRelease(cref);
     if (!ident) {
-      return C_ABSTRACT_HTTP_ERR_ACCES;
+      rc = C_ABSTRACT_HTTP_ERR_ACCES;
+      goto cleanup;
     }
-  } else {
-    free(cbuf);
-    free(kbuf);
   }
 
   {
@@ -2050,17 +2050,27 @@ cah_st_load_mtls(CahStSSLContextRef ssl, const char *cert_path,
     CFRelease(ident);
     st = SSLSetCertificate(ssl, carr);
     CFRelease(carr);
-    return st == 0 ? C_ABSTRACT_HTTP_SUCCESS : C_ABSTRACT_HTTP_ERR_ACCES;
+    rc = st == 0 ? C_ABSTRACT_HTTP_SUCCESS : C_ABSTRACT_HTTP_ERR_ACCES;
   }
+
+cleanup:
+  free(kder);
+  free(cder);
+  free(kbuf);
+  free(cbuf);
+  return rc;
 }
 
 /**
- * @brief Close and release an Apple SecureTransport session.
- * @param session Active SecureTransport session pointer.
- * @return C_ABSTRACT_HTTP_SUCCESS.
+ * @brief Close an Apple SecureTransport session while preserving a primary
+ * error.
+ * @param s Active SecureTransport session pointer.
+ * @param primary_rc Primary operation status to return.
+ * @return @p primary_rc.
  */
-NO_DISCARD static c_abstract_http_error_t cah_st_close(void *session) {
-  struct cah_st_tls_session *s = (struct cah_st_tls_session *)session;
+NO_DISCARD static c_abstract_http_error_t
+cah_st_close_with_err(struct cah_st_tls_session *s,
+                      c_abstract_http_error_t primary_rc) {
   if (s) {
     if (s->ssl) {
       SSLClose(s->ssl);
@@ -2072,24 +2082,17 @@ NO_DISCARD static c_abstract_http_error_t cah_st_close(void *session) {
     free(s->cert_pin);
     free(s);
   }
-  return C_ABSTRACT_HTTP_SUCCESS;
+  return primary_rc;
 }
 
 /**
- * @brief Close an Apple SecureTransport session while preserving a primary
- * error.
- * @param s Active SecureTransport session pointer.
- * @param primary_rc Primary operation status to preserve if non-zero.
- * @return @p primary_rc if non-zero, otherwise `cah_st_close` status.
+ * @brief Close and release an Apple SecureTransport session.
+ * @param session Active SecureTransport session pointer.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
  */
-NO_DISCARD static c_abstract_http_error_t
-cah_st_close_with_err(struct cah_st_tls_session *s,
-                      c_abstract_http_error_t primary_rc) {
-  c_abstract_http_error_t crc = cah_st_close(s);
-  if (crc != C_ABSTRACT_HTTP_SUCCESS) {
-    return primary_rc != C_ABSTRACT_HTTP_SUCCESS ? primary_rc : crc;
-  }
-  return primary_rc;
+NO_DISCARD static c_abstract_http_error_t cah_st_close(void *session) {
+  return cah_st_close_with_err((struct cah_st_tls_session *)session,
+                               C_ABSTRACT_HTTP_SUCCESS);
 }
 
 /**
@@ -2433,17 +2436,19 @@ __declspec(dllimport) long __stdcall DecryptMessage(
 
 /** @brief Windows Schannel concrete client TLS session state */
 struct cah_sch_session {
-  CAH_SEC_HANDLE cred;           /**< Acquired Schannel credential handle */
-  CAH_SEC_HANDLE ctxt;           /**< Active SSPI security context */
-  int has_cred;                  /**< Non-zero when `cred` is initialized */
-  int has_ctxt;                  /**< Non-zero when `ctxt` is initialized */
-  int handshake_done;            /**< Non-zero once handshake completed */
-  int verify_peer;               /**< Non-zero when peer verification on */
-  SOCKET sock;                   /**< Connected Winsock TCP socket */
-  char *host;                    /**< Target SNI / hostname */
-  char *cert_pin;                /**< Optional SPKI SHA-256 pin */
-  void *ca_store;                /**< Optional custom CA `HCERTSTORE` */
-  void *cli_store;               /**< Optional PFX `HCERTSTORE` */
+  CAH_SEC_HANDLE cred; /**< Acquired Schannel credential handle */
+  CAH_SEC_HANDLE ctxt; /**< Active SSPI security context */
+  int has_cred;        /**< Non-zero when `cred` is initialized */
+  int has_ctxt;        /**< Non-zero when `ctxt` is initialized */
+  int handshake_done;  /**< Non-zero once handshake completed */
+  int has_pending_ss;  /**< Non-zero when `pending_ss` awaits flush */
+  long pending_ss;     /**< Deferred `InitializeSecurityContextA` status */
+  int verify_peer;     /**< Non-zero when peer verification on */
+  SOCKET sock;         /**< Connected Winsock TCP socket */
+  char *host;          /**< Target SNI / hostname */
+  char *cert_pin;      /**< Optional SPKI SHA-256 pin */
+  void *ca_store;      /**< Optional custom CA `HCERTSTORE` */
+  void *cli_store;     /**< Optional PFX `HCERTSTORE` */
   CAH_CERT_CONTEXT *cli_cert;    /**< Optional mTLS `CERT_CONTEXT` */
   CAH_SECPKG_STREAM_SIZES sizes; /**< Negotiated TLS record stream sizes */
   unsigned char in_buf[32768];   /**< Ciphertext receive buffer */
@@ -2807,57 +2812,71 @@ NO_DISCARD static c_abstract_http_error_t cah_sch_handshake(void *session,
       }
     }
 
-    memset(in_b, 0, sizeof(in_b));
-    in_b[0].BufferType = 2UL; /* SECBUFFER_TOKEN */
-    in_b[0].pvBuffer = s->in_buf;
-    in_b[0].cbBuffer = (unsigned long)s->in_len;
-    in_b[1].BufferType = 0UL; /* SECBUFFER_EMPTY */
-    in_d.ulVersion = 0UL;
-    in_d.cBuffers = 2UL;
-    in_d.pBuffers = in_b;
+    if (s->has_pending_ss) {
+      ss = s->pending_ss;
+      s->has_pending_ss = 0;
+      s->pending_ss = 0L;
+    } else {
+      memset(in_b, 0, sizeof(in_b));
+      in_b[0].BufferType = 2UL; /* SECBUFFER_TOKEN */
+      in_b[0].pvBuffer = s->in_buf;
+      in_b[0].cbBuffer = (unsigned long)s->in_len;
+      in_b[1].BufferType = 0UL; /* SECBUFFER_EMPTY */
+      in_d.ulVersion = 0UL;
+      in_d.cBuffers = 2UL;
+      in_d.pBuffers = in_b;
 
-    memset(out_b, 0, sizeof(out_b));
-    out_b[0].BufferType = 2UL; /* SECBUFFER_TOKEN */
-    out_d.ulVersion = 0UL;
-    out_d.cBuffers = 1UL;
-    out_d.pBuffers = out_b;
+      memset(out_b, 0, sizeof(out_b));
+      out_b[0].BufferType = 2UL; /* SECBUFFER_TOKEN */
+      out_d.ulVersion = 0UL;
+      out_d.cBuffers = 1UL;
+      out_d.pBuffers = out_b;
 
-    ss = InitializeSecurityContextA(
-        &s->cred, s->has_ctxt ? &s->ctxt : NULL, s->host, isc_flags, 0UL, 0UL,
-        s->has_ctxt ? &in_d : NULL, 0UL, s->has_ctxt ? NULL : &s->ctxt, &out_d,
-        &ctxt_attr, &exp_ts);
-    if (!s->has_ctxt && (ss == 0L || ss == 0x00090312L)) {
-      s->has_ctxt = 1;
-    }
-
-    if (s->has_ctxt && ss != (long)0x80090318L /* SEC_E_INCOMPLETE_MESSAGE */ &&
-        s->in_len > 0U) {
-      if (in_b[1].BufferType == 5UL /* SECBUFFER_EXTRA */ &&
-          in_b[1].cbBuffer > 0UL && in_b[1].cbBuffer <= s->in_len) {
-        size_t extra = (size_t)in_b[1].cbBuffer;
-        memmove(s->in_buf, s->in_buf + (s->in_len - extra), extra);
-        s->in_len = extra;
-      } else {
-        s->in_len = 0;
+      ss = InitializeSecurityContextA(
+          &s->cred, s->has_ctxt ? &s->ctxt : NULL, s->host, isc_flags, 0UL, 0UL,
+          s->has_ctxt ? &in_d : NULL, 0UL, s->has_ctxt ? NULL : &s->ctxt,
+          &out_d, &ctxt_attr, &exp_ts);
+      if (!s->has_ctxt && (ss == 0L || ss == 0x00090312L)) {
+        s->has_ctxt = 1;
       }
-    }
 
-    if (out_b[0].pvBuffer && out_b[0].cbBuffer > 0UL) {
-      s->tx_buf = (unsigned char *)malloc((size_t)out_b[0].cbBuffer);
-      if (!s->tx_buf) {
+      if (s->has_ctxt &&
+          ss != (long)0x80090318L /* SEC_E_INCOMPLETE_MESSAGE */ &&
+          s->in_len > 0U) {
+        if (in_b[1].BufferType == 5UL /* SECBUFFER_EXTRA */ &&
+            in_b[1].cbBuffer > 0UL && in_b[1].cbBuffer <= s->in_len) {
+          size_t extra = (size_t)in_b[1].cbBuffer;
+          memmove(s->in_buf, s->in_buf + (s->in_len - extra), extra);
+          s->in_len = extra;
+        } else {
+          s->in_len = 0;
+        }
+      }
+
+      if (out_b[0].pvBuffer && out_b[0].cbBuffer > 0UL) {
+        s->tx_buf = (unsigned char *)malloc((size_t)out_b[0].cbBuffer);
+        if (!s->tx_buf) {
+          FreeContextBuffer(out_b[0].pvBuffer);
+          return C_ABSTRACT_HTTP_ERR_NOMEM;
+        }
+        memcpy(s->tx_buf, out_b[0].pvBuffer, (size_t)out_b[0].cbBuffer);
+        s->tx_len = (size_t)out_b[0].cbBuffer;
+        s->tx_off = 0;
         FreeContextBuffer(out_b[0].pvBuffer);
-        return C_ABSTRACT_HTTP_ERR_NOMEM;
+        rc = cah_sch_flush_tx(s, out_want);
+        if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+          return rc;
+        }
+        if (*out_want != 0) {
+          if (ss == 0L || (ss < 0L && ss != (long)0x80090318L)) {
+            s->pending_ss = ss;
+            s->has_pending_ss = 1;
+          }
+          return C_ABSTRACT_HTTP_SUCCESS;
+        }
+      } else if (out_b[0].pvBuffer) {
+        FreeContextBuffer(out_b[0].pvBuffer);
       }
-      memcpy(s->tx_buf, out_b[0].pvBuffer, (size_t)out_b[0].cbBuffer);
-      s->tx_len = (size_t)out_b[0].cbBuffer;
-      s->tx_off = 0;
-      FreeContextBuffer(out_b[0].pvBuffer);
-      rc = cah_sch_flush_tx(s, out_want);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS || *out_want != 0) {
-        return rc;
-      }
-    } else if (out_b[0].pvBuffer) {
-      FreeContextBuffer(out_b[0].pvBuffer);
     }
 
     if (ss == 0L /* SEC_E_OK */) {
@@ -3169,26 +3188,32 @@ static int math_crypto_strcasecmp(const char *a, const char *b) {
 }
 
 /**
- * @brief Replace a heap-duplicated string field safely.
- * @param dst Target owned pointer.
+ * @brief Duplicate an optional string into a newly allocated pointer.
  * @param src Source string or NULL.
+ * @param out Output pointer receiving NULL or heap-duplicated string.
  * @return C_ABSTRACT_HTTP_SUCCESS or C_ABSTRACT_HTTP_ERR_NOMEM.
  */
 NO_DISCARD static c_abstract_http_error_t
-cah_crypto_replace_str(char **dst, const char *src) {
-  free(*dst);
-  *dst = NULL;
+cah_crypto_dup_opt_str(const char *src, char **out) {
+  *out = NULL;
   if (!src) {
     return C_ABSTRACT_HTTP_SUCCESS;
   }
-  return c_abstract_http_strdup(src, dst);
+  return c_abstract_http_strdup(src, out);
 }
 
 /* Validate and persist HTTP/3 TLS, CA, mTLS, SPKI pin, and redirect settings.
  */
 NO_DISCARD c_abstract_http_error_t c_abstract_http_h3_apply_tls_config(
     struct HttpConfig *dst, const struct HttpConfig *src) {
-  c_abstract_http_error_t rc;
+  char *new_ca_path = NULL;
+  unsigned char *new_ca_buf = NULL;
+  size_t new_ca_buf_len = 0;
+  char *new_cert_path = NULL;
+  char *new_key_path = NULL;
+  char *new_pin = NULL;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+
   if (!dst || !src) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
@@ -3205,33 +3230,43 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_h3_apply_tls_config(
     return C_ABSTRACT_HTTP_ERR_NOTSUP;
   }
 
-  rc = cah_crypto_replace_str(&dst->ca_path, src->ca_path);
+  rc = cah_crypto_dup_opt_str(src->ca_path, &new_ca_path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
-  free(dst->ca_buffer);
-  dst->ca_buffer = NULL;
-  dst->ca_buffer_len = 0;
   if (src->ca_buffer && src->ca_buffer_len > 0) {
-    dst->ca_buffer = (unsigned char *)malloc(src->ca_buffer_len);
-    if (!dst->ca_buffer) {
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
+    new_ca_buf = (unsigned char *)malloc(src->ca_buffer_len);
+    if (!new_ca_buf) {
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
     }
-    memcpy(dst->ca_buffer, src->ca_buffer, src->ca_buffer_len);
-    dst->ca_buffer_len = src->ca_buffer_len;
+    memcpy(new_ca_buf, src->ca_buffer, src->ca_buffer_len);
+    new_ca_buf_len = src->ca_buffer_len;
   }
-  rc = cah_crypto_replace_str(&dst->client_cert_path, src->client_cert_path);
+  rc = cah_crypto_dup_opt_str(src->client_cert_path, &new_cert_path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
-  rc = cah_crypto_replace_str(&dst->client_key_path, src->client_key_path);
+  rc = cah_crypto_dup_opt_str(src->client_key_path, &new_key_path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
-  rc = cah_crypto_replace_str(&dst->cert_pin_sha256, src->cert_pin_sha256);
+  rc = cah_crypto_dup_opt_str(src->cert_pin_sha256, &new_pin);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
+
+  free(dst->ca_path);
+  dst->ca_path = new_ca_path;
+  free(dst->ca_buffer);
+  dst->ca_buffer = new_ca_buf;
+  dst->ca_buffer_len = new_ca_buf_len;
+  free(dst->client_cert_path);
+  dst->client_cert_path = new_cert_path;
+  free(dst->client_key_path);
+  dst->client_key_path = new_key_path;
+  free(dst->cert_pin_sha256);
+  dst->cert_pin_sha256 = new_pin;
 
   dst->verify_peer = src->verify_peer;
   dst->verify_host = src->verify_host;
@@ -3245,6 +3280,14 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_h3_apply_tls_config(
   dst->read_timeout_ms = src->read_timeout_ms;
   dst->write_timeout_ms = src->write_timeout_ms;
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  free(new_pin);
+  free(new_key_path);
+  free(new_cert_path);
+  free(new_ca_buf);
+  free(new_ca_path);
+  return rc;
 }
 
 /* Verify HTTP/3 peer TLS configuration, hostname/CN, CA/mTLS, and SPKI pin. */
@@ -3372,12 +3415,14 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_h3_advance_redirect(
   }
   status = (*io_res)->status_code;
   frc = http_response_free(*io_res);
-  free(*io_res);
-  *io_res = NULL;
   if (frc != C_ABSTRACT_HTTP_SUCCESS) {
+    free(*io_res);
+    *io_res = NULL;
     free(next_url);
     return frc;
   }
+  free(*io_res);
+  *io_res = NULL;
   free(*io_redir_url);
   *io_redir_url = next_url;
   hop_req->url = next_url;
@@ -3422,11 +3467,9 @@ int math_c_abstract_http_format_clen(const struct HttpRequest *req,
 /* Read an entire certificate or key file from disk into a heap buffer. */
 NO_DISCARD c_abstract_http_error_t c_abstract_http_read_file_bytes(
     const char *path, unsigned char **out_buf, size_t *out_len) {
-  FILE *f = NULL;
+  c_abstract_http_error_t rc;
   unsigned char *buf = NULL;
   size_t len = 0;
-  size_t cap = 1024U;
-  unsigned char chunk[512];
 
   if (!path || path[0] == '\0' || !out_buf || !out_len) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
@@ -3434,44 +3477,13 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_read_file_bytes(
   *out_buf = NULL;
   *out_len = 0;
 
-#if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
-  fopen_s(&f, path, "rb");
-#else
-  f = fopen(path, "rb");
-#endif
-  if (!f) {
-    return C_ABSTRACT_HTTP_ERR_ACCES;
-  }
-
-  buf = (unsigned char *)malloc(cap);
-  if (!buf) {
-    fclose(f);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
-  }
-
-  for (;;) {
-    size_t nr = fread(chunk, 1U, sizeof(chunk), f);
-    if (nr > 0U) {
-      if (len + nr > cap) {
-        size_t ncap = (len + nr) * 2U;
-        unsigned char *nb = (unsigned char *)realloc(buf, ncap);
-        if (!nb) {
-          free(buf);
-          fclose(f);
-          return C_ABSTRACT_HTTP_ERR_NOMEM;
-        }
-        buf = nb;
-        cap = ncap;
-      }
-      memcpy(buf + len, chunk, nr);
-      len += nr;
+  rc = http_fs_read_file(path, &buf, &len);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    if (rc == C_ABSTRACT_HTTP_ERR_NOMEM) {
+      return rc;
     }
-    if (nr < sizeof(chunk)) {
-      break;
-    }
+    goto map_acces;
   }
-  fclose(f);
-
   if (len == 0U) {
     free(buf);
     return C_ABSTRACT_HTTP_ERR_ACCES;
@@ -3479,6 +3491,9 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_read_file_bytes(
   *out_buf = buf;
   *out_len = len;
   return C_ABSTRACT_HTTP_SUCCESS;
+
+map_acces:;
+  return C_ABSTRACT_HTTP_ERR_ACCES;
 }
 
 /**
@@ -3553,8 +3568,10 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_pem_or_der_decode(
     }
     rc = base64_decode(b64_clean, b64_len, out_der, out_der_len);
     free(b64_clean);
-    return rc == C_ABSTRACT_HTTP_SUCCESS ? C_ABSTRACT_HTTP_SUCCESS
-                                         : C_ABSTRACT_HTTP_ERR_ACCES;
+    return rc == C_ABSTRACT_HTTP_SUCCESS
+               ? C_ABSTRACT_HTTP_SUCCESS
+               : (rc == C_ABSTRACT_HTTP_ERR_NOMEM ? C_ABSTRACT_HTTP_ERR_NOMEM
+                                                  : C_ABSTRACT_HTTP_ERR_ACCES);
   }
 
   if (in[0] != 0x30U) {

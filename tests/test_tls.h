@@ -175,11 +175,13 @@ TEST test_tls_oom(void) {
     int rc_test_tmp = rc;
     g_mock_alloc_fail = 0;
     ASSERT_EQ_FMT(C_ABSTRACT_HTTP_ERR_NOMEM, rc_test_tmp, "%d");
+    ASSERT_EQ(NULL, key);
   }
 
 #if !defined(_WIN32)
   g_mock_pthread_fail = 1;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, abstract_http_tls_key_create(&key, NULL));
+  ASSERT_EQ(NULL, key);
   g_mock_pthread_fail = 0;
 #endif
 

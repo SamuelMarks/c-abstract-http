@@ -72,6 +72,58 @@ NO_DISCARD static c_abstract_http_error_t ngh3_mock_wakeup_fail(void *ctx) {
   return C_ABSTRACT_HTTP_ERR_IO;
 }
 
+/** @brief External timer hook tracking state for `test_http_nghttp3.h` */
+struct ngh3_ext_timer_state {
+  /** @brief Number of `add_timer` calls observed */
+  int added;
+  /** @brief Number of `cancel_timer` calls observed */
+  int canceled;
+  /** @brief Last canceled timer identifier */
+  int last_canceled_id;
+  /** @brief Non-zero to force `cancel_timer` failure */
+  int fail_cancel;
+};
+
+/**
+ * @brief Mock external `add_timer` hook for `http_nghttp3_send_multi` tests.
+ * @param ctx Pointer to `struct ngh3_ext_timer_state`.
+ * @param timeout_ms Requested timeout in milliseconds.
+ * @param cb Timer callback pointer.
+ * @param user_data Callback user data.
+ * @param out_timer_id Output timer identifier.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
+NO_DISCARD static c_abstract_http_error_t
+ngh3_mock_ext_add_timer(void *ctx, long timeout_ms, http_timer_cb cb,
+                        void *user_data, int *out_timer_id) {
+  struct ngh3_ext_timer_state *st = (struct ngh3_ext_timer_state *)ctx;
+  (void)timeout_ms;
+  (void)cb;
+  (void)user_data;
+  st->added++;
+  if (out_timer_id) {
+    *out_timer_id = 77;
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
+/**
+ * @brief Mock external `cancel_timer` hook for `http_nghttp3_send_multi` tests.
+ * @param ctx Pointer to `struct ngh3_ext_timer_state`.
+ * @param timer_id Timer identifier to cancel.
+ * @return C_ABSTRACT_HTTP_SUCCESS or C_ABSTRACT_HTTP_ERR_IO.
+ */
+NO_DISCARD static c_abstract_http_error_t
+ngh3_mock_ext_cancel_timer(void *ctx, int timer_id) {
+  struct ngh3_ext_timer_state *st = (struct ngh3_ext_timer_state *)ctx;
+  st->canceled++;
+  st->last_canceled_id = timer_id;
+  if (st->fail_cancel) {
+    return C_ABSTRACT_HTTP_ERR_IO;
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
 TEST test_nghttp3_global_and_context_lifecycle(void) {
   struct HttpTransportContext *ctx = NULL;
 
@@ -162,7 +214,9 @@ TEST test_nghttp3_h3_loopback_and_branches(void) {
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_nghttp3_send(NULL, &req, &res));
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_nghttp3_send(ctx, NULL, &res));
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_nghttp3_send(ctx, &req, NULL));
+  res = (struct HttpResponse *)(size_t)1;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_nghttp3_send(ctx, &req, &res));
+  ASSERT(res == NULL);
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
 
   config.timeout_ms = 0;
@@ -364,12 +418,30 @@ TEST test_nghttp3_h3_loopback_and_branches(void) {
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
               http_nghttp3_send_multi(ctx, NULL, &multi, NULL));
 
+    futs[0] = &f1;
+    futs[1] = &f2;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_nghttp3_send_multi(ctx, NULL, &multi, futs));
+    {
+      struct HttpMultiRequest bad_multi;
+      memset(&bad_multi, 0, sizeof(bad_multi));
+      bad_multi.count = 1;
+      bad_multi.requests = NULL;
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+                http_nghttp3_send_multi(ctx, NULL, &bad_multi, futs));
+    }
+
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&r1));
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&r2));
     r1.url = (char *)"https://example.com/one";
     r2.url = (char *)"https://example.com/two";
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&multi, &r1));
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&multi, &r2));
+
+    futs[0] = &f1;
+    futs[1] = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              http_nghttp3_send_multi(ctx, NULL, &multi, futs));
 
     futs[0] = &f1;
     futs[1] = &f2;
@@ -592,6 +664,14 @@ TEST test_nghttp3_fallback_proxy_and_parts(void) {
   ASSERT(http_nghttp3_send(ctx, &req, &res) != C_ABSTRACT_HTTP_SUCCESS);
   g_mock_alloc_fail = 0;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_nghttp3_send(ctx, &req, &res));
+  {
+    char *saved_url = req.url;
+    req.url = (char *)"not-a-valid-url";
+    res = (struct HttpResponse *)(size_t)1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_nghttp3_send(ctx, &req, &res));
+    ASSERT(res == NULL);
+    req.url = saved_url;
+  }
   g_mock_headers_free_fail = 0;
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
 
@@ -982,6 +1062,7 @@ TEST test_nghttp3_tls_redirects_clen_and_multiplexing(void) {
     {
       struct ModalityEventLoop *ext_l = NULL;
       struct HttpLoopHooks ext_h;
+      struct ngh3_ext_timer_state ext_st;
       memset(&ext_h, 0, sizeof(ext_h));
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
                 http_loop_init_external(&ext_l, &ext_h));
@@ -1006,6 +1087,62 @@ TEST test_nghttp3_tls_redirects_clen_and_multiplexing(void) {
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_future_free(&f1));
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_future_free(&f2));
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(ext_l));
+      ext_l = NULL;
+
+      /* External loop with add_timer + cancel_timer (run == NULL -> fallback)
+       */
+      req2.url = (char *)"https://example.com/mux-2";
+      memset(&ext_st, 0, sizeof(ext_st));
+      memset(&ext_h, 0, sizeof(ext_h));
+      ext_h.external_context = &ext_st;
+      ext_h.add_timer = ngh3_mock_ext_add_timer;
+      ext_h.cancel_timer = ngh3_mock_ext_cancel_timer;
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                http_loop_init_external(&ext_l, &ext_h));
+      memset(&f1, 0, sizeof(f1));
+      memset(&f2, 0, sizeof(f2));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                http_nghttp3_send_multi(ctx, ext_l, &multi, futs));
+      ASSERT_EQ(1, ext_st.added);
+      ASSERT_EQ(1, ext_st.canceled);
+      ASSERT_EQ(77, ext_st.last_canceled_id);
+      ASSERT_EQ(200, f1.response->status_code);
+      ASSERT_EQ(200, f2.response->status_code);
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(f1.response));
+      free(f1.response);
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(f2.response));
+      free(f2.response);
+
+      /* External loop cancel_timer failure when run returns ERR_NOTSUP */
+      ext_st.fail_cancel = 1;
+      memset(&f1, 0, sizeof(f1));
+      memset(&f2, 0, sizeof(f2));
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+                http_nghttp3_send_multi(ctx, ext_l, &multi, futs));
+      ext_st.fail_cancel = 0;
+
+      /* Fallback owned_loop timer failure after external add+cancel */
+      memset(&f1, 0, sizeof(f1));
+      memset(&f2, 0, sizeof(f2));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                c_abstract_http_test_set_loop_op_fail(4, 1));
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+                http_nghttp3_send_multi(ctx, ext_l, &multi, futs));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                c_abstract_http_test_set_loop_op_fail(0, 0));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(ext_l));
+
+      /* Real caller loop where http_loop_run fails before firing timer_id */
+      memset(&f1, 0, sizeof(f1));
+      memset(&f2, 0, sizeof(f2));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                c_abstract_http_test_set_loop_op_fail(5, 0));
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+                http_nghttp3_send_multi(ctx, loop, &multi, futs));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                c_abstract_http_test_set_loop_op_fail(0, 0));
+      /* Verify timer_id was canceled so subsequent http_loop_run is safe */
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_run(loop));
     }
 
     /* 5. Loop op failures & OOM sweep across send_multi */

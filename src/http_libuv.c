@@ -179,21 +179,21 @@ http_libuv_context_free(struct HttpTransportContext *ctx) {
   c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   LOG_DEBUG("http_libuv_context_free: Entering");
   if (ctx) {
-    c_abstract_http_error_t prc;
+    c_abstract_http_error_t prc = C_ABSTRACT_HTTP_SUCCESS;
     rc = http_config_free(&ctx->config);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(ctx);
-      return rc;
+      goto uv_free_pool;
     }
+  uv_free_pool:;
     prc = uv_pool_clear(ctx);
     if (prc != C_ABSTRACT_HTTP_SUCCESS) {
       free(ctx);
-      return prc;
+      return (rc != C_ABSTRACT_HTTP_SUCCESS) ? rc : prc;
     }
     free(ctx);
   }
   LOG_DEBUG("http_libuv_context_free: Exiting");
-  return C_ABSTRACT_HTTP_SUCCESS;
+  return rc;
 }
 
 /* Apply configuration to the transport context. */
@@ -540,6 +540,8 @@ struct libuv_state {
   size_t streamed_body_len;
   /** @brief Non-zero when response included `Connection: close` */
   int peer_conn_close;
+  /** @brief Non-zero while an async `uv_getaddrinfo` request is in flight */
+  int resolving;
 };
 
 /**
@@ -573,6 +575,8 @@ static void libuv_on_close(uv_handle_t *handle) {
  */
 NO_DISCARD static c_abstract_http_error_t
 libuv_finish(struct libuv_state *state, c_abstract_http_error_t error) {
+  uv_loop_t *target_loop =
+      state->active_loop ? state->active_loop : &state->loop;
   uv_tcp_t *sock_ptr =
       state->active_socket ? state->active_socket : &state->socket;
   if (state->done) {
@@ -580,11 +584,13 @@ libuv_finish(struct libuv_state *state, c_abstract_http_error_t error) {
   }
   state->done = 1;
   state->error_code = (int)error;
-  if (state->stop_loop_on_done || !state->active_loop) {
-    uv_stop(state->active_loop ? state->active_loop : &state->loop);
-  }
 
   LOG_DEBUG("libuv_finish: Finished with error=%d", (int)error);
+
+  if (state->resolving) {
+    uv_cancel((uv_req_t *)&state->resolver);
+    state->resolving = 0;
+  }
 
   free(state->socks_host);
   state->socks_host = NULL;
@@ -597,6 +603,9 @@ libuv_finish(struct libuv_state *state, c_abstract_http_error_t error) {
 
   if (state->keep_socket_open) {
     uv_read_stop((uv_stream_t *)sock_ptr);
+    if (state->stop_loop_on_done || !state->active_loop) {
+      uv_stop(target_loop);
+    }
   } else if (state->has_socket) {
     uv_close((uv_handle_t *)sock_ptr, libuv_on_close);
     state->has_socket = 0;
@@ -624,9 +633,8 @@ static void libuv_on_timeout(uv_timer_t *handle) {
 static void libuv_alloc_cb(uv_handle_t *handle, size_t suggested_size,
                            uv_buf_t *buf) {
   struct libuv_state *state = (struct libuv_state *)handle->data;
+  size_t needed = suggested_size > 4096U ? suggested_size : 4096U;
   size_t avail;
-  if (suggested_size) {
-  }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   if (g_mock_libuv_alloc_fail == 1 ||
@@ -637,11 +645,12 @@ static void libuv_alloc_cb(uv_handle_t *handle, size_t suggested_size,
   }
 #endif
 
-  avail = state->res_cap - state->res_len;
-
-  if (!state->res_buf || avail < 4096) {
-    size_t new_cap = state->res_cap == 0 ? 8192 : state->res_cap * 2;
+  if (!state->res_buf || state->res_len + 1U + needed > state->res_cap) {
+    size_t new_cap = state->res_cap == 0U ? 8192U : state->res_cap * 2U;
     char *new_buf;
+    while (new_cap < state->res_len + 1U + needed) {
+      new_cap *= 2U;
+    }
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
     if (g_mock_libuv_alloc_fail == 3) {
       new_buf = NULL;
@@ -658,11 +667,15 @@ static void libuv_alloc_cb(uv_handle_t *handle, size_t suggested_size,
     }
     state->res_buf = new_buf;
     state->res_cap = new_cap;
-    avail = state->res_cap - state->res_len;
   }
 
+  avail = state->res_cap - state->res_len - 1U;
   buf->base = state->res_buf + state->res_len;
+#ifdef _WIN32
   buf->len = (ULONG)avail;
+#else
+  buf->len = avail;
+#endif
 }
 
 /**
@@ -934,10 +947,11 @@ uv_helper_free_res_buf(struct HttpResponse *test_res, char *buf,
   free(buf);
   if (test_res) {
     c_abstract_http_error_t frc = http_response_free(test_res);
-    free(test_res);
     if (frc != C_ABSTRACT_HTTP_SUCCESS) {
+      free(test_res);
       return frc;
     }
+    free(test_res);
   }
   return primary_rc;
 }
@@ -1102,7 +1116,7 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_libuv_helpers(void) {
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     free(h);
     free(path);
-    return rc;
+    goto cleanup_req;
   }
   free(h);
   h = NULL;
@@ -1111,6 +1125,8 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_libuv_helpers(void) {
 
   {
     char buf2[] = "HTTP/1.1 200 OK\r\nKey: Value\r\nNoColon\r\n\r\nBODY";
+    struct HttpResponse *tmp_r;
+    c_abstract_http_error_t prc;
     state.done = 0;
     state.error_code = 0;
     state.headers_parsed = 0;
@@ -1121,17 +1137,22 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_libuv_helpers(void) {
     state.res = &test_res;
     rc = parse_headers(&state);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return uv_helper_free_res_buf(test_res, NULL, rc);
+      goto free_buf2;
     }
-    rc = uv_helper_free_res_buf(test_res, NULL, C_ABSTRACT_HTTP_SUCCESS);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
-    }
+  free_buf2:;
+    prc = rc;
+    tmp_r = test_res;
     test_res = NULL;
+    rc = uv_helper_free_res_buf(tmp_r, NULL, prc);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup_req;
+    }
   }
 
   {
     char buf3[] = "HTTP/1.1\r\n\r\n";
+    struct HttpResponse *tmp_r;
+    c_abstract_http_error_t prc;
     state.done = 0;
     state.error_code = 0;
     state.headers_parsed = 0;
@@ -1141,17 +1162,22 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_libuv_helpers(void) {
     state.res = &test_res;
     rc = parse_headers(&state);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return uv_helper_free_res_buf(test_res, NULL, rc);
+      goto free_buf3;
     }
-    rc = uv_helper_free_res_buf(test_res, NULL, C_ABSTRACT_HTTP_SUCCESS);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
-    }
+  free_buf3:;
+    prc = rc;
+    tmp_r = test_res;
     test_res = NULL;
+    rc = uv_helper_free_res_buf(tmp_r, NULL, prc);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup_req;
+    }
   }
 
   {
     char buf4[] = "HTTP/1.1 200 OK\r\n\r\nCHUNK_DATA";
+    struct HttpResponse *tmp_r;
+    c_abstract_http_error_t prc;
     req.on_chunk = test_helper_chunk_cb;
     state.done = 0;
     state.error_code = 0;
@@ -1162,16 +1188,17 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_libuv_helpers(void) {
     state.res = &test_res;
     rc = parse_headers(&state);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      req.on_chunk = NULL;
-      return uv_helper_free_res_buf(test_res, NULL, rc);
+      goto free_buf4;
     }
-    rc = uv_helper_free_res_buf(test_res, NULL, C_ABSTRACT_HTTP_SUCCESS);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      req.on_chunk = NULL;
-      return rc;
-    }
+  free_buf4:;
+    prc = rc;
     req.on_chunk = NULL;
+    tmp_r = test_res;
     test_res = NULL;
+    rc = uv_helper_free_res_buf(tmp_r, NULL, prc);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup_req;
+    }
   }
 
   {
@@ -1184,6 +1211,7 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_libuv_helpers(void) {
     state.headers_parsed = 0;
     state.res_buf = NULL;
     libuv_on_read((uv_stream_t *)&state.socket, UV_EOF, &b);
+    libuv_on_read((uv_stream_t *)&state.socket, 4, &b);
 
     state.done = 0;
     state.res_buf = eof_hdr;
@@ -1212,6 +1240,11 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_libuv_helpers(void) {
     state.res_buf = NULL;
     state.res_cap = 0;
     state.res_len = 0;
+    libuv_alloc_cb((uv_handle_t *)&state.socket, 10000U, &ab);
+    free(state.res_buf);
+    state.res_buf = NULL;
+    state.res_cap = 0;
+    state.res_len = 0;
     g_mock_libuv_alloc_fail = 3;
     libuv_alloc_cb((uv_handle_t *)&state.socket, 0, &ab3);
     g_mock_libuv_alloc_fail = 0;
@@ -1226,6 +1259,7 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_libuv_helpers(void) {
       uv_loop_init(&st_alloc.loop);
       st_alloc.loop.data = &st_alloc;
       uv_tcp_init(&st_alloc.loop, &st_alloc.socket);
+      st_alloc.has_socket = 1;
       uv_read_start((uv_stream_t *)&st_alloc.socket, libuv_alloc_cb,
                     libuv_on_read);
       st_alloc.socket.data = &st_alloc;
@@ -1248,12 +1282,18 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_libuv_helpers(void) {
       rc = uv_helper_free_res_buf(res_obj, st_alloc.res_buf,
                                   C_ABSTRACT_HTTP_SUCCESS);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rc;
+        goto cleanup_req;
       }
     }
   }
 
-  return http_request_free(&req);
+cleanup_req: {
+  c_abstract_http_error_t req_frc = http_request_free(&req);
+  if (req_frc != C_ABSTRACT_HTTP_SUCCESS) {
+    return (rc != C_ABSTRACT_HTTP_SUCCESS) ? rc : req_frc;
+  }
+}
+  return rc;
 }
 #endif
 
@@ -1639,6 +1679,9 @@ uv_complete_keep_alive_read(struct libuv_state *state) {
  */
 NO_DISCARD static c_abstract_http_error_t
 libuv_on_read_impl(struct libuv_state *state, ssize_t nread) {
+  if (state->done) {
+    return C_ABSTRACT_HTTP_SUCCESS;
+  }
   if (nread < 0) {
     if (nread == UV_ENOBUFS) {
       return libuv_finish(state, C_ABSTRACT_HTTP_ERR_NOMEM);
@@ -1758,14 +1801,20 @@ static void libuv_on_write(uv_write_t *req, int status) {
   struct libuv_state *state = (struct libuv_state *)req->data;
   uv_tcp_t *sock_ptr =
       state->active_socket ? state->active_socket : &state->socket;
+  int r;
   if (status < 0) {
     LOG_DEBUG("libuv_on_write: Error status=%d", status);
     LIBUV_VOID_CB_DISPATCH(libuv_finish(state, C_ABSTRACT_HTTP_ERR_IO));
     return;
   }
 
-  if (uv_read_start((uv_stream_t *)sock_ptr, libuv_alloc_cb, libuv_on_read) <
-      0) {
+  r = uv_read_start((uv_stream_t *)sock_ptr, libuv_alloc_cb, libuv_on_read);
+#if defined(UV_EALREADY)
+  if (r < 0 && r != UV_EALREADY)
+#else
+  if (r < 0)
+#endif
+  {
     LOG_DEBUG("libuv_on_write: Error uv_read_start failed");
     LIBUV_VOID_CB_DISPATCH(libuv_finish(state, C_ABSTRACT_HTTP_ERR_IO));
   }
@@ -1832,6 +1881,7 @@ static void libuv_on_resolved(uv_getaddrinfo_t *resolver, int status,
   uv_tcp_t *sock_ptr =
       state->active_socket ? state->active_socket : &state->socket;
 
+  state->resolving = 0;
   if (status < 0) {
     LOG_DEBUG("libuv_on_resolved: Error status=%d", status);
     LIBUV_VOID_CB_DISPATCH(
@@ -2045,7 +2095,7 @@ uv_parse_proxy_url(const char *proxy_url, char **out_host, int *out_port,
  */
 NO_DISCARD static c_abstract_http_error_t
 uv_pool_destroy_conn(struct UvIdleConn *c) {
-  if (!c->socket.is_closing) {
+  if (!uv_is_closing((const uv_handle_t *)&c->socket)) {
     uv_close((uv_handle_t *)&c->socket, libuv_on_close);
   }
   c->loop.data = c;
@@ -2301,18 +2351,18 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
   char *proxy_host = NULL;
   int proxy_port = 0;
   int socks_mode = 0;
-  const char *dial_host;
-  int dial_port;
-  const char *req_target;
-  const char *conn_hdr;
+  const char *dial_host = NULL;
+  int dial_port = 0;
+  const char *req_target = NULL;
+  const char *conn_hdr = NULL;
   int has_conn_hdr = 0;
   int req_wants_close = 0;
   char port_str[16];
-  const char *method_str;
-  size_t i;
+  const char *method_str = NULL;
+  size_t i = 0;
   size_t req_cap = 4096;
   struct addrinfo hints;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   if (req->parts.count > 0 && !req->body) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
@@ -2329,7 +2379,7 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
 
   rc = parse_url(req->url, &host, &port, &path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
 
   if (strncmp(req->url, "https://", 8) == 0) {
@@ -2340,9 +2390,7 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
     rc = c_abstract_http_tls_verify_handshake_config(
         &ctx->config, host, presented_cn, mock_spki, sizeof(mock_spki));
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(host);
-      free(path);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2353,9 +2401,7 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
     rc = uv_parse_proxy_url(ctx->config.proxy_url, &proxy_host, &proxy_port,
                             &socks_mode);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(host);
-      free(path);
-      return rc;
+      goto cleanup;
     }
     dial_host = proxy_host;
     dial_port = proxy_port;
@@ -2372,10 +2418,7 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
 
   rc = get_method_str(req->method, &method_str);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(proxy_host);
-    free(host);
-    free(path);
-    return rc;
+    goto cleanup;
   }
 
   for (i = 0; i < req->headers.count; ++i) {
@@ -2402,10 +2445,8 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
     state->req_buf = (char *)malloc(req_cap);
   }
   if (!state->req_buf) {
-    free(proxy_host);
-    free(host);
-    free(path);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
 #if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
@@ -2439,12 +2480,8 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
           new_buf = (char *)realloc(state->req_buf, req_cap);
         }
         if (!new_buf) {
-          free(proxy_host);
-          free(host);
-          free(path);
-          free(state->req_buf);
-          state->req_buf = NULL;
-          return C_ABSTRACT_HTTP_ERR_NOMEM;
+          rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+          goto cleanup;
         }
         state->req_buf = new_buf;
       }
@@ -2466,12 +2503,7 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
       rc = http_cookie_jar_build_header(ctx->config.cookie_jar, req->url,
                                         &cookie_hdr);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(proxy_host);
-        free(host);
-        free(path);
-        free(state->req_buf);
-        state->req_buf = NULL;
-        return rc;
+        goto cleanup;
       }
       if (cookie_hdr) {
         size_t clen = strlen(cookie_hdr) + 12U;
@@ -2481,12 +2513,8 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
           new_buf = (char *)realloc(state->req_buf, req_cap);
           if (!new_buf) {
             free(cookie_hdr);
-            free(proxy_host);
-            free(host);
-            free(path);
-            free(state->req_buf);
-            state->req_buf = NULL;
-            return C_ABSTRACT_HTTP_ERR_NOMEM;
+            rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+            goto cleanup;
           }
           state->req_buf = new_buf;
         }
@@ -2547,12 +2575,8 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
         new_buf = (char *)realloc(state->req_buf, req_cap);
       }
       if (!new_buf) {
-        free(proxy_host);
-        free(host);
-        free(path);
-        free(state->req_buf);
-        state->req_buf = NULL;
-        return C_ABSTRACT_HTTP_ERR_NOMEM;
+        rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+        goto cleanup;
       }
       state->req_buf = new_buf;
     }
@@ -2562,15 +2586,10 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
     size_t out_read;
     char chunk_buf[4096];
     for (;;) {
-      c_abstract_http_error_t chunk_rc = req->read_chunk(
-          req->read_chunk_user_data, chunk_buf, sizeof(chunk_buf), &out_read);
-      if (chunk_rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(proxy_host);
-        free(host);
-        free(path);
-        free(state->req_buf);
-        state->req_buf = NULL;
-        return chunk_rc;
+      rc = req->read_chunk(req->read_chunk_user_data, chunk_buf,
+                           sizeof(chunk_buf), &out_read);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        goto cleanup;
       }
       if (out_read == 0) {
         break;
@@ -2587,12 +2606,8 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
           new_buf = (char *)realloc(state->req_buf, req_cap);
         }
         if (!new_buf) {
-          free(proxy_host);
-          free(host);
-          free(path);
-          free(state->req_buf);
-          state->req_buf = NULL;
-          return C_ABSTRACT_HTTP_ERR_NOMEM;
+          rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+          goto cleanup;
         }
         state->req_buf = new_buf;
       }
@@ -2602,14 +2617,12 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
   }
 
   free(path);
+  path = NULL;
 
   if (!reused_conn) {
     if (uv_tcp_init(target_loop, state->active_socket) < 0) {
-      free(proxy_host);
-      free(host);
-      free(state->req_buf);
-      state->req_buf = NULL;
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
     }
   }
   state->has_socket = 1;
@@ -2617,32 +2630,29 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
 
   if (ctx->config.timeout_ms > 0) {
     if (uv_timer_init(target_loop, &state->timer) < 0) {
-      free(proxy_host);
-      free(host);
       LIBUV_VOID_CB_DISPATCH(libuv_finish(state, C_ABSTRACT_HTTP_ERR_NOMEM));
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
     }
     state->has_timer = 1;
     state->timer.data = state;
     if (uv_timer_start(&state->timer, libuv_on_timeout,
                        (uint64_t)ctx->config.timeout_ms, 0) < 0) {
-      free(proxy_host);
-      free(host);
       LIBUV_VOID_CB_DISPATCH(libuv_finish(state, C_ABSTRACT_HTTP_ERR_NOMEM));
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
     }
   }
 
   if (reused_conn) {
     uv_buf_t wbuf = uv_buf_init(state->req_buf, (unsigned int)state->req_len);
-    free(proxy_host);
-    free(host);
     state->write_req.data = state;
     if (uv_write(&state->write_req, (uv_stream_t *)state->active_socket, &wbuf,
                  1, libuv_on_write) < 0) {
       LIBUV_VOID_CB_DISPATCH(libuv_finish(state, C_ABSTRACT_HTTP_ERR_IO));
     }
-    return C_ABSTRACT_HTTP_SUCCESS;
+    rc = C_ABSTRACT_HTTP_SUCCESS;
+    goto cleanup;
   }
 
   if (socks_mode != 0) {
@@ -2663,10 +2673,20 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
                      dial_host, port_str, &hints) < 0) {
     LIBUV_VOID_CB_DISPATCH(
         libuv_finish(state, C_ABSTRACT_HTTP_ERR_HOSTUNREACH));
+  } else {
+    state->resolving = 1;
   }
+  rc = C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
   free(proxy_host);
   free(host);
-  return C_ABSTRACT_HTTP_SUCCESS;
+  free(path);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    free(state->req_buf);
+    state->req_buf = NULL;
+  }
+  return rc;
 }
 
 /**
@@ -2765,7 +2785,8 @@ uv_send_single_hop(struct HttpTransportContext *ctx,
           return C_ABSTRACT_HTTP_ERR_NOMEM;
         }
       } else {
-#if !defined(C_ABSTRACT_HTTP_HAVE_REAL_LIBUV)
+#if defined(C_ABSTRACT_HTTP_TEST_OOM) &&                                       \
+    !defined(C_ABSTRACT_HTTP_HAVE_REAL_LIBUV)
         pconn->loop.stop = 0;
 #endif
       }
@@ -2773,12 +2794,16 @@ uv_send_single_hop(struct HttpTransportContext *ctx,
       rc = uv_arm_state_on_loop(ctx, &pconn->loop, 1, &pconn->socket, reused,
                                 req, res, &state);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        uv_run(&pconn->loop, UV_RUN_DEFAULT);
-        uv_loop_close(&pconn->loop);
         free(state.req_buf);
         free(state.res_buf);
-        free(pconn);
+        free(state.socks_host);
         free(ka_host);
+        if (reused && !state.has_socket) {
+          return uv_pool_destroy_with_err(pconn, rc);
+        }
+        uv_run(&pconn->loop, UV_RUN_DEFAULT);
+        uv_loop_close(&pconn->loop);
+        free(pconn);
         return rc;
       }
 
@@ -2803,10 +2828,11 @@ uv_send_single_hop(struct HttpTransportContext *ctx,
           c_abstract_http_error_t free_rc;
           *res = NULL;
           free_rc = http_response_free(tmp_r);
-          free(tmp_r);
           if (free_rc != C_ABSTRACT_HTTP_SUCCESS) {
+            free(tmp_r);
             return uv_pool_destroy_with_err(pconn, free_rc);
           }
+          free(tmp_r);
         }
         drc = uv_pool_destroy_conn(pconn);
         if (drc != C_ABSTRACT_HTTP_SUCCESS) {
@@ -2823,10 +2849,11 @@ uv_send_single_hop(struct HttpTransportContext *ctx,
           free(ka_host);
           *res = NULL;
           free_rc = http_response_free(tmp_r);
-          free(tmp_r);
           if (free_rc != C_ABSTRACT_HTTP_SUCCESS) {
+            free(tmp_r);
             return free_rc;
           }
+          free(tmp_r);
           return rc;
         }
         free(ka_host);
@@ -2838,10 +2865,11 @@ uv_send_single_hop(struct HttpTransportContext *ctx,
           c_abstract_http_error_t free_rc;
           *res = NULL;
           free_rc = http_response_free(tmp_r);
-          free(tmp_r);
           if (free_rc != C_ABSTRACT_HTTP_SUCCESS) {
+            free(tmp_r);
             return free_rc;
           }
+          free(tmp_r);
           return rc;
         }
       }
@@ -2861,6 +2889,7 @@ uv_send_single_hop(struct HttpTransportContext *ctx,
     uv_loop_close(&state.loop);
     free(state.req_buf);
     free(state.res_buf);
+    free(state.socks_host);
     return rc;
   }
 
@@ -2877,10 +2906,11 @@ uv_send_single_hop(struct HttpTransportContext *ctx,
       c_abstract_http_error_t free_rc;
       *res = NULL;
       free_rc = http_response_free(tmp_r);
-      free(tmp_r);
       if (free_rc != C_ABSTRACT_HTTP_SUCCESS) {
+        free(tmp_r);
         return free_rc;
       }
+      free(tmp_r);
     }
     return (c_abstract_http_error_t)state.error_code;
   }
@@ -2936,6 +2966,7 @@ http_libuv_send(struct HttpTransportContext *ctx, const struct HttpRequest *req,
   if (!ctx || !req || !res) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
+  *res = NULL;
 
   hop_req = *req;
   for (hop = 0; hop <= LIBUV_MAX_REDIRECTS; ++hop) {
@@ -3141,13 +3172,28 @@ NO_DISCARD static c_abstract_http_error_t uv_finish_multi_cleanup(
   size_t i;
   c_abstract_http_error_t cleanup_err;
 
+  for (i = 0; i < count; ++i) {
+    if (!slots[i].st.done || slots[i].st.has_socket || slots[i].st.has_timer) {
+      LIBUV_VOID_CB_DISPATCH(
+          libuv_finish(&slots[i].st, C_ABSTRACT_HTTP_ERR_CANCELED));
+    }
+    free(slots[i].st.socks_host);
+    slots[i].st.socks_host = NULL;
+  }
+  uv_run(&batch->uv_loop, UV_RUN_DEFAULT);
   uv_loop_close(&batch->uv_loop);
   for (i = 0; i < count; ++i) {
     if (!slots[i].settled && slots[i].res) {
-      c_abstract_http_error_t rrc = http_response_free(slots[i].res);
-      free(slots[i].res);
+      struct HttpResponse *tmp_r = slots[i].res;
       slots[i].res = NULL;
-      primary_rc = (primary_rc != C_ABSTRACT_HTTP_SUCCESS) ? primary_rc : rrc;
+      cleanup_err = http_response_free(tmp_r);
+      if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
+        primary_rc =
+            (primary_rc != C_ABSTRACT_HTTP_SUCCESS) ? primary_rc : cleanup_err;
+        goto uv_slot_free_res_ptr;
+      }
+    uv_slot_free_res_ptr:;
+      free(tmp_r);
     }
     free(slots[i].st.req_buf);
     free(slots[i].st.res_buf);
@@ -3162,13 +3208,21 @@ NO_DISCARD static c_abstract_http_error_t uv_finish_multi_cleanup(
   } else if (caller_loop) {
     cleanup_err = abstract_http_event_loop_test_unstop(caller_loop);
     if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
-      return cleanup_err;
+      if (primary_rc == C_ABSTRACT_HTTP_SUCCESS) {
+        primary_rc = cleanup_err;
+      }
+      goto uv_wakeup_caller;
     }
+  uv_wakeup_caller:;
     cleanup_err = http_loop_wakeup(caller_loop);
     if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
-      return cleanup_err;
+      if (primary_rc == C_ABSTRACT_HTTP_SUCCESS) {
+        primary_rc = cleanup_err;
+      }
+      goto uv_multi_done;
     }
   }
+uv_multi_done:;
   return primary_rc;
 }
 
@@ -3187,7 +3241,7 @@ uv_arm_multi_slot(struct HttpTransportContext *ctx,
                   struct uv_multi_slot *slot, size_t *out_active) {
   c_abstract_http_error_t rc;
 
-  if (!slot->future) {
+  if (!slot->future || !req) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
   rc = uv_arm_state_on_loop(ctx, &batch->uv_loop, 0, NULL, 0, req, &slot->res,
@@ -3200,7 +3254,7 @@ uv_arm_multi_slot(struct HttpTransportContext *ctx,
     if (batch->first_err == C_ABSTRACT_HTTP_SUCCESS) {
       batch->first_err = rc;
     }
-    return !slot->future ? rc : C_ABSTRACT_HTTP_SUCCESS;
+    return rc;
   }
   if (slot->st.done) {
     slot->settled = 1;
@@ -3231,7 +3285,7 @@ NO_DISCARD c_abstract_http_error_t http_libuv_send_multi(
   c_abstract_http_error_t rc;
   cah_cppcheck_mut_ptr((void *)ctx);
 
-  if (!ctx || !multi || !futures) {
+  if (!ctx || !multi || !futures || (multi->count > 0 && !multi->requests)) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
   if (multi->count == 0) {
@@ -3274,9 +3328,13 @@ NO_DISCARD c_abstract_http_error_t http_libuv_send_multi(
     rc = uv_arm_multi_slot(ctx, &batch, multi->requests[i], &slots[i],
                            &active_slots);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return uv_finish_multi_cleanup(&batch, slots, multi->count, owned_loop,
-                                     loop, rc);
+      if (!slots[i].settled) {
+        return uv_finish_multi_cleanup(&batch, slots, multi->count, owned_loop,
+                                       loop, rc);
+      }
+      goto next_uv_multi_slot;
     }
+  next_uv_multi_slot:;
   }
 
   if (active_slots > 0) {

@@ -235,15 +235,17 @@ struct AbstractHttpTlsKey {
 
 NO_DISCARD c_abstract_http_error_t abstract_http_tls_key_create(
     struct AbstractHttpTlsKey **key, void (*destructor)(void *)) {
+  struct AbstractHttpTlsKey *k;
   if (!key) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
-  *key = (struct AbstractHttpTlsKey *)malloc(sizeof(struct AbstractHttpTlsKey));
-  if (!*key) {
+  k = (struct AbstractHttpTlsKey *)malloc(sizeof(struct AbstractHttpTlsKey));
+  if (!k) {
     return C_ABSTRACT_HTTP_ERR_NOMEM;
   }
-  (*key)->value = NULL;
-  (*key)->destructor = destructor;
+  k->value = NULL;
+  k->destructor = destructor;
+  *key = k;
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -290,25 +292,27 @@ struct AbstractHttpTlsKey {
 
 NO_DISCARD c_abstract_http_error_t abstract_http_tls_key_create(
     struct AbstractHttpTlsKey **key, void (*destructor)(void *)) {
+  struct AbstractHttpTlsKey *k;
   int err;
   LOG_DEBUG("abstract_http_tls_key_create: Entering");
   if (!key) {
     LOG_DEBUG("abstract_http_tls_key_create: Error EINVAL");
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
-  *key = (struct AbstractHttpTlsKey *)malloc(sizeof(struct AbstractHttpTlsKey));
-  if (!*key) {
+  k = (struct AbstractHttpTlsKey *)malloc(sizeof(struct AbstractHttpTlsKey));
+  if (!k) {
     LOG_DEBUG("abstract_http_tls_key_create: Error ENOMEM");
     return C_ABSTRACT_HTTP_ERR_NOMEM;
   }
-  err = pthread_key_create(&(*key)->key, destructor);
+  err = pthread_key_create(&k->key, destructor);
   if (err != 0) {
     LOG_DEBUG(
         "abstract_http_tls_key_create: Error pthread_key_create failed with %d",
         err);
-    free(*key);
+    free(k);
     return C_ABSTRACT_HTTP_ERR_IO;
   }
+  *key = k;
   LOG_DEBUG("abstract_http_tls_key_create: Success");
   return C_ABSTRACT_HTTP_SUCCESS;
 }

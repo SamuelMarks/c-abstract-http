@@ -212,11 +212,11 @@ TEST test_coroutine_errors(void) {
 NO_DISCARD static c_abstract_http_error_t
 mock_co_init(struct AbstractHttpCoroutine **co, size_t stack_size,
              abstract_http_coroutine_cb cb, void *arg) {
-  static int dummy = 0;
+  static void *dummy = NULL;
   if (stack_size || cb || arg) {
   }
   if (co)
-    *co = (struct AbstractHttpCoroutine *)&dummy;
+    *co = (struct AbstractHttpCoroutine *)(void *)&dummy;
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 NO_DISCARD static c_abstract_http_error_t
@@ -310,10 +310,7 @@ TEST test_coroutine_hooks(void) {
 #define ABSTRACT_HTTP_NO_UCONTEXT 1
 #endif
 #if defined(__APPLE__) && defined(__MACH__)
-#if defined(__aarch64__) || defined(__arm64__) || defined(__arm__) ||          \
-    defined(__aarch64) || defined(EMSCRIPTEN)
 #define ABSTRACT_HTTP_NO_UCONTEXT 1
-#endif
 #elif defined(__linux__) && !defined(__GLIBC__)
 #define ABSTRACT_HTTP_NO_UCONTEXT 1
 #endif
@@ -358,8 +355,15 @@ TEST test_coroutine_fallback_paths(void) {
               c_abstract_http_test_coroutine_reset_fallback());
 
     g_mock_pthread_fail = 1;
+    /* Invalid args must fail with ERR_INVAL before init_fallback_key() runs */
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              abstract_http_coroutine_init(NULL, 0, dummy_coroutine_cb, NULL));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              abstract_http_coroutine_init(&co, 0, NULL, NULL));
+
     rc = abstract_http_coroutine_init(&co, 0, dummy_coroutine_cb, NULL);
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
+    ASSERT_EQ(NULL, co);
 
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
               c_abstract_http_test_coroutine_reset_fallback());
@@ -367,6 +371,35 @@ TEST test_coroutine_fallback_paths(void) {
     rc = abstract_http_coroutine_yield();
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
     g_mock_pthread_fail = 0;
+
+    /* Ensure fallback key is initialized, then test mutex/cond init rollbacks
+     */
+    rc = abstract_http_coroutine_init(&co, 0, dummy_coroutine_cb, NULL);
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, rc);
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_coroutine_free(co));
+    co = NULL;
+
+    /* 1. pthread_mutex_init failure */
+    g_mock_pthread_fail = 1;
+    rc = abstract_http_coroutine_init(&co, 0, dummy_coroutine_cb, NULL);
+    g_mock_pthread_fail = 0;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
+    ASSERT_EQ(NULL, co);
+
+    /* 2. First pthread_cond_init (cond_resume) failure -> destroys mutex */
+    g_mock_pthread_fail = 4;
+    rc = abstract_http_coroutine_init(&co, 0, dummy_coroutine_cb, NULL);
+    g_mock_pthread_fail = 0;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
+    ASSERT_EQ(NULL, co);
+
+    /* 3. Second pthread_cond_init (cond_yield) failure -> destroys cond_resume
+     * & mutex */
+    g_mock_pthread_fail = 5;
+    rc = abstract_http_coroutine_init(&co, 0, dummy_coroutine_cb, NULL);
+    g_mock_pthread_fail = 0;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
+    ASSERT_EQ(NULL, co);
   }
 #endif
 

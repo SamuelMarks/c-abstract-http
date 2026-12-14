@@ -1,6 +1,6 @@
 # Usage
 
-This guide covers CMake integration, client lifecycle, synchronous and concurrent HTTP requests, error percolation, OAuth 2.0 grants, streaming, WebSockets, Server-Sent Events (SSE), multipart uploads, and custom event-loop hooks in `c-abstract-http`.
+This guide covers CMake integration, client lifecycle, synchronous and concurrent HTTP requests, error percolation, OAuth 2.0 grants, streaming, WebSockets, Server-Sent Events (SSE), multipart uploads, custom event-loop hooks, and `c-fs` filesystem helpers in `c-abstract-http`.
 
 All examples conform strictly to ISO C89 (ANSI C / C90) and percolate `c_abstract_http_error_t` without discarding `NO_DISCARD` return values.
 
@@ -99,7 +99,7 @@ Use `http_client_send(client, &req, &res)` to dispatch requests through the unif
 #include <c_abstract_http/win_compat_sym.h>
 /* clang-format on */
 
-c_abstract_http_error_t fetch_json(struct HttpClient *client) {
+NO_DISCARD c_abstract_http_error_t fetch_json(struct HttpClient *client) {
   struct HttpRequest req;
   struct HttpResponse *res = NULL;
   const char *content_type = NULL;
@@ -159,7 +159,8 @@ Every API call returns `c_abstract_http_error_t` (`0` is `C_ABSTRACT_HTTP_SUCCES
 #include <c_abstract_http/c_abstract_http.h>
 /* clang-format on */
 
-c_abstract_http_error_t log_transport_result(c_abstract_http_error_t rc) {
+NO_DISCARD c_abstract_http_error_t
+log_transport_result(c_abstract_http_error_t rc) {
   switch (rc) {
   case C_ABSTRACT_HTTP_SUCCESS:
     return C_ABSTRACT_HTTP_SUCCESS;
@@ -196,7 +197,8 @@ c_abstract_http_error_t log_transport_result(c_abstract_http_error_t rc) {
 #include <c_abstract_http/c_abstract_http.h>
 /* clang-format on */
 
-c_abstract_http_error_t request_client_token(struct HttpClient *client) {
+NO_DISCARD c_abstract_http_error_t
+request_client_token(struct HttpClient *client) {
   struct HttpRequest req;
   struct HttpResponse *res = NULL;
   c_abstract_http_error_t rc;
@@ -232,7 +234,7 @@ c_abstract_http_error_t request_client_token(struct HttpClient *client) {
 #include <c_abstract_http/c_abstract_http.h>
 /* clang-format on */
 
-c_abstract_http_error_t intercept_oauth_callback(void) {
+NO_DISCARD c_abstract_http_error_t intercept_oauth_callback(void) {
   char *code = NULL;
   char *state = NULL;
   char *err = NULL;
@@ -267,7 +269,7 @@ c_abstract_http_error_t intercept_oauth_callback(void) {
 
 ## 6. Streaming Downloads & Concurrent Multi-Requests
 
-Register `req.on_chunk` (`http_on_chunk_fn`) to stream large responses without buffering the entire payload in memory, or dispatch batches via `http_client_send_multi`:
+Register `req.on_chunk` (`http_on_chunk_fn`) to stream large responses without buffering the entire payload in memory, `req.read_chunk` (`http_read_chunk_fn`) for streaming uploads, `req.on_progress` / `req.cancel_token` for transfer progress and cooperative cancellation, or dispatch batches via `http_client_send_multi`:
 
 ```c
 /* clang-format off */
@@ -276,9 +278,8 @@ Register `req.on_chunk` (`http_on_chunk_fn`) to stream large responses without b
 #include <c_abstract_http/win_compat_sym.h>
 /* clang-format on */
 
-static c_abstract_http_error_t on_body_chunk(void *user_data,
-                                                const void *chunk,
-                                                size_t len) {
+NO_DISCARD static c_abstract_http_error_t
+on_body_chunk(void *user_data, const void *chunk, size_t len) {
   size_t *total = (size_t *)user_data;
   if (chunk) {
     *total += len;
@@ -286,9 +287,8 @@ static c_abstract_http_error_t on_body_chunk(void *user_data,
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-static c_abstract_http_error_t on_multi_progress(size_t current_bytes,
-                                                    size_t total_bytes,
-                                                    void *user_data) {
+NO_DISCARD static c_abstract_http_error_t
+on_multi_progress(size_t current_bytes, size_t total_bytes, void *user_data) {
   if (user_data) {
   }
   printf("Progress: %" SIZE_T_FMT " / %" SIZE_T_FMT "\n", current_bytes,
@@ -296,9 +296,8 @@ static c_abstract_http_error_t on_multi_progress(size_t current_bytes,
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-c_abstract_http_error_t setup_streaming_Callbacks(struct HttpRequest *req,
-                                                     size_t *counter,
-                                                     http_multi_progress_cb *out_cb) {
+NO_DISCARD c_abstract_http_error_t setup_streaming_callbacks(
+    struct HttpRequest *req, size_t *counter, http_multi_progress_cb *out_cb) {
   if (!req || !counter || !out_cb) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
@@ -331,6 +330,8 @@ Both `C_ABSTRACT_HTTP_ENABLE_WEBSOCKETS` and `C_ABSTRACT_HTTP_ENABLE_SSE` defaul
 
 ### WebSockets (`http_ws.h`)
 
+`http_ws.h` supports `ws://`, `wss://`, `http://`, and `https://` endpoints via blocking read loops (`c_abstract_http_ws_sync_read_loop`), full-duplex non-blocking upgraded sockets on `client->loop` (`c_abstract_http_ws_async_connect` / `c_abstract_http_ws_send_async`), chunk-stream registration (`c_abstract_http_ws_async_register`), and custom `wss://` TLS hooks (`c_abstract_http_ws_set_tls_hooks`):
+
 ```c
 /* clang-format off */
 #include <stdio.h>
@@ -338,7 +339,7 @@ Both `C_ABSTRACT_HTTP_ENABLE_WEBSOCKETS` and `C_ABSTRACT_HTTP_ENABLE_SSE` defaul
 #include <c_abstract_http/win_compat_sym.h>
 /* clang-format on */
 
-static c_abstract_http_error_t
+NO_DISCARD static c_abstract_http_error_t
 on_ws_msg(const struct c_abstract_http_ws_event *ev, void *user_data) {
   if (user_data) {
   }
@@ -347,22 +348,23 @@ on_ws_msg(const struct c_abstract_http_ws_event *ev, void *user_data) {
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-static c_abstract_http_error_t on_ws_err(int error_code, void *user_data) {
+NO_DISCARD static c_abstract_http_error_t on_ws_err(int error_code,
+                                                    void *user_data) {
   if (user_data) {
   }
   fprintf(stderr, "WS error: %d\n", error_code);
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-static c_abstract_http_error_t on_ws_closed(int status_code,
-                                               void *user_data) {
+NO_DISCARD static c_abstract_http_error_t on_ws_closed(int status_code,
+                                                       void *user_data) {
   if (user_data) {
   }
   printf("WS closed with status %d\n", status_code);
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-c_abstract_http_error_t run_ws_session(struct HttpClient *client) {
+NO_DISCARD c_abstract_http_error_t run_ws_session(struct HttpClient *client) {
   struct HttpRequest req;
   struct c_abstract_http_ws_config cfg;
   c_abstract_http_error_t rc;
@@ -373,7 +375,7 @@ c_abstract_http_error_t run_ws_session(struct HttpClient *client) {
     return rc;
   }
 
-  rc = c_abstract_http_strdup("https://echo.example.com/ws", &req.url);
+  rc = c_abstract_http_strdup("wss://echo.example.com/ws", &req.url);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     free_rc = http_request_free(&req);
     return free_rc != C_ABSTRACT_HTTP_SUCCESS ? free_rc : rc;
@@ -406,7 +408,7 @@ c_abstract_http_error_t run_ws_session(struct HttpClient *client) {
 #include <c_abstract_http/c_abstract_http.h>
 /* clang-format on */
 
-static c_abstract_http_error_t
+NO_DISCARD static c_abstract_http_error_t
 on_sse_ev(const struct c_abstract_http_sse_event *ev, void *user_data) {
   if (user_data) {
   }
@@ -415,20 +417,21 @@ on_sse_ev(const struct c_abstract_http_sse_event *ev, void *user_data) {
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-static c_abstract_http_error_t on_sse_err(int error_code, void *user_data) {
+NO_DISCARD static c_abstract_http_error_t on_sse_err(int error_code,
+                                                     void *user_data) {
   if (user_data) {
   }
   fprintf(stderr, "SSE error: %d\n", error_code);
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-static c_abstract_http_error_t on_sse_closed(void *user_data) {
+NO_DISCARD static c_abstract_http_error_t on_sse_closed(void *user_data) {
   if (user_data) {
   }
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-c_abstract_http_error_t run_sse_stream(struct HttpClient *client) {
+NO_DISCARD c_abstract_http_error_t run_sse_stream(struct HttpClient *client) {
   struct HttpRequest req;
   struct c_abstract_http_sse_config cfg;
   c_abstract_http_error_t rc;
@@ -476,7 +479,7 @@ Use `http_request_add_part` and optional `http_request_add_part_header_last` to 
 #include <c_abstract_http/c_abstract_http.h>
 /* clang-format on */
 
-c_abstract_http_error_t upload_multipart(struct HttpClient *client) {
+NO_DISCARD c_abstract_http_error_t upload_multipart(struct HttpClient *client) {
   struct HttpRequest req;
   struct HttpResponse *res = NULL;
   const char *meta_json = "{\"title\":\"report\"}";
@@ -544,13 +547,13 @@ Task callbacks match `abstract_http_thread_task_cb` and return `c_abstract_http_
 #include <c_abstract_http/c_abstract_http.h>
 /* clang-format on */
 
-static c_abstract_http_error_t worker_task(void *arg) {
+NO_DISCARD static c_abstract_http_error_t worker_task(void *arg) {
   const char *job_name = (const char *)arg;
   printf("Executing job: %s\n", job_name);
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-c_abstract_http_error_t run_pool_jobs(void) {
+NO_DISCARD c_abstract_http_error_t run_pool_jobs(void) {
   struct AbstractHttpThreadPool *pool = NULL;
   char job1[] = "sync-catalog";
   char job2[] = "flush-metrics";
@@ -582,30 +585,29 @@ All hook callbacks in `struct HttpLoopHooks` return `c_abstract_http_error_t`:
 #include <c_abstract_http/c_abstract_http.h>
 /* clang-format on */
 
-static c_abstract_http_error_t custom_add_fd(void *ctx, int fd, int events,
-                                                http_loop_cb cb,
-                                                void *user_data) {
+NO_DISCARD static c_abstract_http_error_t
+custom_add_fd(void *ctx, int fd, int events, http_loop_cb cb, void *user_data) {
   if (ctx || fd || events || cb || user_data) {
   }
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-static c_abstract_http_error_t custom_mod_fd(void *ctx, int fd, int events) {
+NO_DISCARD static c_abstract_http_error_t custom_mod_fd(void *ctx, int fd,
+                                                        int events) {
   if (ctx || fd || events) {
   }
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-static c_abstract_http_error_t custom_remove_fd(void *ctx, int fd) {
+NO_DISCARD static c_abstract_http_error_t custom_remove_fd(void *ctx, int fd) {
   if (ctx || fd) {
   }
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-static c_abstract_http_error_t custom_add_timer(void *ctx, long timeout_ms,
-                                                   http_timer_cb cb,
-                                                   void *user_data,
-                                                   int *out_timer_id) {
+NO_DISCARD static c_abstract_http_error_t
+custom_add_timer(void *ctx, long timeout_ms, http_timer_cb cb, void *user_data,
+                 int *out_timer_id) {
   if (ctx || timeout_ms || cb || user_data) {
   }
   if (out_timer_id) {
@@ -614,19 +616,20 @@ static c_abstract_http_error_t custom_add_timer(void *ctx, long timeout_ms,
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-static c_abstract_http_error_t custom_cancel_timer(void *ctx, int timer_id) {
+NO_DISCARD static c_abstract_http_error_t custom_cancel_timer(void *ctx,
+                                                              int timer_id) {
   if (ctx || timer_id) {
   }
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-static c_abstract_http_error_t custom_wakeup(void *ctx) {
+NO_DISCARD static c_abstract_http_error_t custom_wakeup(void *ctx) {
   if (ctx) {
   }
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-c_abstract_http_error_t attach_external_loop(void *host_reactor) {
+NO_DISCARD c_abstract_http_error_t attach_external_loop(void *host_reactor) {
   struct ModalityEventLoop *loop = NULL;
   struct HttpLoopHooks hooks;
   c_abstract_http_error_t rc;
@@ -645,5 +648,72 @@ c_abstract_http_error_t attach_external_loop(void *host_reactor) {
     return rc;
   }
   return http_loop_free(loop);
+}
+```
+
+---
+
+## 11. `c-fs` Filesystem Helpers: Multipart File Uploads, Atomic Downloads & Cookie Persistence
+
+`http_fs.h` (included automatically by `<c_abstract_http/c_abstract_http.h>`) provides cross-platform UTF-8 file helpers backed by `c-fs`, including disk-backed multipart attachments (`http_request_add_part_file`), parent-directory-creating atomic downloads (`http_response_save_to_file_ex`), Netscape cookie-jar persistence (`http_cookie_jar_save_file`, `http_cookie_jar_load_file`), and TLS certificate/key path validation (`http_config_validate_tls_paths`):
+
+```c
+/* clang-format off */
+#include <stdlib.h>
+#include <c_abstract_http/c_abstract_http.h>
+/* clang-format on */
+
+NO_DISCARD c_abstract_http_error_t
+upload_and_persist_cookies(struct HttpClient *client,
+                           struct HttpCookieJar *jar) {
+  struct HttpRequest req;
+  struct HttpResponse *res = NULL;
+  c_abstract_http_error_t rc;
+  c_abstract_http_error_t free_rc;
+
+  rc = http_request_init(&req);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return rc;
+  }
+  req.method = HTTP_POST;
+  rc = c_abstract_http_strdup("https://example.com/upload", &req.url);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  /* Automatically extracts basename ("report.json") and MIME ("application/json") */
+  rc = http_request_add_part_file(&req, "document", "uploads/report.json",
+                                  NULL, NULL);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  rc = http_client_send(client, &req, &res);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  /* Atomically save response body, creating missing parent directories */
+  rc = http_response_save_to_file_ex(res, "downloads/out/reply.json", 1, 1);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  /* Persist cookie jar atomically in Netscape cookie format */
+  rc = http_cookie_jar_save_file(jar, "state/cookies.txt", 1, 1);
+
+cleanup:
+  if (res) {
+    free_rc = http_response_free(res);
+    free(res);
+    if (rc == C_ABSTRACT_HTTP_SUCCESS && free_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      rc = free_rc;
+    }
+  }
+  free_rc = http_request_free(&req);
+  if (rc == C_ABSTRACT_HTTP_SUCCESS && free_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    rc = free_rc;
+  }
+  return rc;
 }
 ```

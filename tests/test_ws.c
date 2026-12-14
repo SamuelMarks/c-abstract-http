@@ -3087,6 +3087,7 @@ TEST test_ws_upgraded_socket_event_loop(void) {
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
               c_abstract_http_test_set_ws_send_mode(0));
     /* Missing Sec-WebSocket-Key header when ws_ctx already allocated */
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_ws_init(&req, NULL));
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_headers_free(&req.headers));
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_headers_init(&req.headers));
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
@@ -4404,6 +4405,219 @@ TEST test_ws_wss_tls_and_sync_upgraded_loop(void) {
 }
 #endif
 
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+NO_DISCARD static c_abstract_http_error_t
+mock_send_fail_with_res(struct HttpTransportContext *ctx,
+                        const struct HttpRequest *req,
+                        struct HttpResponse **res_out) {
+  struct HttpResponse *r;
+  c_abstract_http_error_t rc;
+  (void)ctx;
+  (void)req;
+  r = (struct HttpResponse *)calloc(1, sizeof(*r));
+  if (!r) {
+    return C_ABSTRACT_HTTP_ERR_NOMEM;
+  }
+  rc = http_response_init(r);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    free(r);
+    return rc;
+  }
+  *res_out = r;
+  return C_ABSTRACT_HTTP_ERR_IO;
+}
+
+TEST test_ws_cleanup_audit_regressions(void) {
+  struct HttpRequest req;
+  struct HttpClient client;
+  int step;
+
+  /* 1. ws_init header OOM rollback detaches and frees newly created ws_ctx */
+  for (step = 0; step < 14; ++step) {
+    c_abstract_http_error_t irc;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+    g_mock_alloc_fail = 1;
+    g_mock_alloc_count = step;
+    irc = c_abstract_http_ws_init(&req, NULL);
+    g_mock_alloc_fail = 0;
+    g_mock_alloc_count = 0;
+    if (irc == C_ABSTRACT_HTTP_SUCCESS) {
+      ASSERT(req.ws_ctx != NULL);
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_ws_free(&req));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+      break;
+    }
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, irc);
+    ASSERT_EQ(NULL, req.ws_ctx);
+    ASSERT(req.read_chunk == NULL);
+    ASSERT_EQ(NULL, req.read_chunk_user_data);
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+  }
+
+  /* 1b. ws_init header OOM rollback when ws_stream_ctx_free reports error */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+  g_mock_cond_free_fail = 1;
+  g_mock_alloc_fail = 1;
+  g_mock_alloc_count = 4;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, c_abstract_http_ws_init(&req, NULL));
+  g_mock_alloc_fail = 0;
+  g_mock_alloc_count = 0;
+  g_mock_cond_free_fail = 0;
+  ASSERT_EQ(NULL, req.ws_ctx);
+  ASSERT(req.read_chunk == NULL);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+
+  /* 1c. ws_init header OOM preserves caller-owned pre-existing ws_ctx */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_ws_init(&req, NULL));
+  g_mock_alloc_fail = 1;
+  g_mock_alloc_count = 0;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, c_abstract_http_ws_init(&req, NULL));
+  g_mock_alloc_fail = 0;
+  ASSERT(req.ws_ctx != NULL);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_ws_free(&req));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+
+  /* 2. Single-call ws_free frees all fields even on parser/mutex/cond error */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_ws_init(&req, NULL));
+  {
+    struct ws_stream_ctx *sctx = (struct ws_stream_ctx *)req.ws_ctx;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              ws_parser_init(&sctx->async_parser, NULL, NULL, NULL, NULL));
+    sctx->has_async_parser = 1;
+  }
+  g_mock_parser_destroy_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, c_abstract_http_ws_free(&req));
+  g_mock_parser_destroy_fail = 0;
+  ASSERT_EQ(NULL, req.ws_ctx);
+  ASSERT(req.read_chunk == NULL);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_ws_init(&req, NULL));
+  g_mock_mutex_free_fail = 1;
+  g_mock_cond_free_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, c_abstract_http_ws_free(&req));
+  g_mock_cond_free_fail = 0;
+  g_mock_mutex_free_fail = 0;
+  ASSERT_EQ(NULL, req.ws_ctx);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+
+  /* 3. ws_sync_read_loop frees non-NULL res and req.ws_ctx when send fails */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_client_init(&client));
+  client.send = mock_send_fail_with_res;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+            c_abstract_http_ws_sync_read_loop(&client, &req, NULL, NULL, NULL,
+                                              NULL, NULL));
+  ASSERT_EQ(NULL, req.ws_ctx);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_client_free(&client));
+
+#if !defined(C_ABSTRACT_HTTP_SINGLE_THREADED) && !defined(__EMSCRIPTEN__) &&   \
+    !defined(__MSDOS__) && !defined(__DOS__) && !defined(DOS)
+  /* 4. async_connect & ws_sync_upgraded_socket_loop cleanup error branches */
+  {
+    struct HttpClient acli;
+    struct HttpClient raw_cli;
+    struct HttpLoopHooks lhooks;
+    struct HttpClient ext_cli;
+    struct HttpRawTlsHooks thooks;
+    struct ws_mock_tls_ctl ctl;
+    struct AbstractHttpThreadPool *pool = NULL;
+    struct ws_test_server_cfg srv;
+    char wss_url[128];
+    char *dup_url = NULL;
+    int listen_fd = -1;
+    int port = 0;
+
+    memset(&acli, 0, sizeof(acli));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_init(&acli.loop));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+    req.url = "ftp://bad";
+    g_mock_cond_free_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, c_abstract_http_ws_async_connect(
+                                          &acli, &req, NULL, NULL, NULL, NULL));
+    g_mock_cond_free_fail = 0;
+    ASSERT_EQ(NULL, req.ws_ctx);
+    req.url = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(acli.loop));
+
+    memset(&raw_cli, 0, sizeof(raw_cli));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_client_init(&raw_cli));
+    raw_cli.send = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_ws_init(&req, NULL));
+    req.url = "bad://url";
+    g_mock_cond_free_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+              c_abstract_http_ws_sync_read_loop(&raw_cli, &req, NULL, NULL,
+                                                NULL, NULL, NULL));
+    g_mock_cond_free_fail = 0;
+    ASSERT_EQ(NULL, req.ws_ctx);
+    req.url = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_client_free(&raw_cli));
+
+    /* async_connect add_fd fail + tls_hooks.close fail */
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              ws_bind_ephemeral_listener(&listen_fd, &port));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              abstract_http_thread_pool_init(&pool, 1));
+    memset(&srv, 0, sizeof(srv));
+    srv.srv_fd = listen_fd;
+    srv.mode = 10;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              abstract_http_thread_pool_push(pool, ws_test_srv_task, &srv));
+
+    memset(&lhooks, 0, sizeof(lhooks));
+    memset(&ext_cli, 0, sizeof(ext_cli));
+    lhooks.add_fd = ws_ext_add_fail;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_loop_init_external(&ext_cli.loop, &lhooks));
+    memset(&ctl, 0, sizeof(ctl));
+    ctl.fail_close = 1;
+    memset(&thooks, 0, sizeof(thooks));
+    thooks.provider_data = &ctl;
+    thooks.open = ws_mock_tls_open;
+    thooks.handshake = ws_mock_tls_handshake;
+    thooks.read = ws_mock_tls_read;
+    thooks.write = ws_mock_tls_write;
+    thooks.close = ws_mock_tls_close;
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+#if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
+    sprintf_s(wss_url, sizeof(wss_url), "wss://127.0.0.1:%d/chat", port);
+#else
+    c89stringutils_snprintf(wss_url, sizeof(wss_url), "wss://127.0.0.1:%d/chat",
+                            port);
+#endif
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_strdup(wss_url, &dup_url));
+    req.url = dup_url;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_ws_set_tls_hooks(&req, &thooks));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+              c_abstract_http_ws_async_connect(&ext_cli, &req, NULL, NULL, NULL,
+                                               NULL));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_ws_free(&req));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(ext_cli.loop));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_thread_pool_free(pool));
+#if defined(_WIN32)
+    closesocket((SOCKET)listen_fd);
+#else
+    close(listen_fd);
+#endif
+  }
+#endif
+
+  PASS();
+}
+#endif
+
 SUITE(ws_suite) {
   RUN_TEST(test_ws_rfc6455_framing_edge_cases);
   RUN_TEST(test_ws_callback_error_percolation);
@@ -4496,6 +4710,7 @@ SUITE(ws_suite) {
 #endif
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   RUN_TEST(test_ws_free_ooms);
+  RUN_TEST(test_ws_cleanup_audit_regressions);
 #endif
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   RUN_TEST(test_ws_async_task_null);

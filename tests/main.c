@@ -31,6 +31,7 @@
 /* Include test suites */
 
 #include "test_http_types.h"
+#include "test_http_fs.h"
 #include "test_event_loop.h"
 #ifndef C_ABSTRACT_HTTP_SINGLE_THREADED
 #include "test_thread_pool.h"
@@ -163,6 +164,7 @@ int main(int argc, char **argv) {
   GREATEST_MAIN_BEGIN();
 
   RUN_SUITE(http_types_suite);
+  RUN_SUITE(http_fs_suite);
   RUN_SUITE(event_loop_suite);
 #ifndef C_ABSTRACT_HTTP_SINGLE_THREADED
   RUN_SUITE(thread_pool_suite);

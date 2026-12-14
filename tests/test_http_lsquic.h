@@ -75,6 +75,58 @@ NO_DISCARD static c_abstract_http_error_t lsq_mock_wakeup_fail(void *ctx) {
   return C_ABSTRACT_HTTP_ERR_IO;
 }
 
+/** @brief External timer hook tracking state for `test_http_lsquic.h` */
+struct lsq_ext_timer_state {
+  /** @brief Number of `add_timer` calls observed */
+  int added;
+  /** @brief Number of `cancel_timer` calls observed */
+  int canceled;
+  /** @brief Last canceled timer identifier */
+  int last_canceled_id;
+  /** @brief Non-zero to force `cancel_timer` failure */
+  int fail_cancel;
+};
+
+/**
+ * @brief Mock external `add_timer` hook for `http_lsquic_send_multi` tests.
+ * @param ctx Pointer to `struct lsq_ext_timer_state`.
+ * @param timeout_ms Requested timeout in milliseconds.
+ * @param cb Timer callback pointer.
+ * @param user_data Callback user data.
+ * @param out_timer_id Output timer identifier.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
+NO_DISCARD static c_abstract_http_error_t
+lsq_mock_ext_add_timer(void *ctx, long timeout_ms, http_timer_cb cb,
+                       void *user_data, int *out_timer_id) {
+  struct lsq_ext_timer_state *st = (struct lsq_ext_timer_state *)ctx;
+  (void)timeout_ms;
+  (void)cb;
+  (void)user_data;
+  st->added++;
+  if (out_timer_id) {
+    *out_timer_id = 88;
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
+/**
+ * @brief Mock external `cancel_timer` hook for `http_lsquic_send_multi` tests.
+ * @param ctx Pointer to `struct lsq_ext_timer_state`.
+ * @param timer_id Timer identifier to cancel.
+ * @return C_ABSTRACT_HTTP_SUCCESS or C_ABSTRACT_HTTP_ERR_IO.
+ */
+NO_DISCARD static c_abstract_http_error_t
+lsq_mock_ext_cancel_timer(void *ctx, int timer_id) {
+  struct lsq_ext_timer_state *st = (struct lsq_ext_timer_state *)ctx;
+  st->canceled++;
+  st->last_canceled_id = timer_id;
+  if (st->fail_cancel) {
+    return C_ABSTRACT_HTTP_ERR_IO;
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
 TEST test_lsquic_global_and_context_lifecycle(void) {
   struct HttpTransportContext *ctx = NULL;
 
@@ -178,7 +230,9 @@ TEST test_lsquic_h3_loopback_and_branches(void) {
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_lsquic_send(NULL, &req, &res));
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_lsquic_send(ctx, NULL, &res));
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_lsquic_send(ctx, &req, NULL));
+  res = (struct HttpResponse *)(size_t)1;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_lsquic_send(ctx, &req, &res));
+  ASSERT(res == NULL);
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
 
   config.timeout_ms = 0;
@@ -409,6 +463,14 @@ TEST test_lsquic_h3_loopback_and_branches(void) {
               http_lsquic_send_multi(ctx, NULL, &multi, futs));
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
               http_lsquic_send_multi(ctx, loop, &multi, futs));
+    {
+      struct HttpMultiRequest bad_multi;
+      memset(&bad_multi, 0, sizeof(bad_multi));
+      bad_multi.count = 1;
+      bad_multi.requests = NULL;
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+                http_lsquic_send_multi(ctx, NULL, &bad_multi, futs));
+    }
 
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&r1));
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&r2));
@@ -416,6 +478,13 @@ TEST test_lsquic_h3_loopback_and_branches(void) {
     r2.url = (char *)"https://example.com/two";
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&multi, &r1));
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&multi, &r2));
+
+    futs[0] = &f1;
+    futs[1] = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              http_lsquic_send_multi(ctx, NULL, &multi, futs));
+    futs[0] = &f1;
+    futs[1] = &f2;
 
     memset(&f1, 0, sizeof(f1));
     memset(&f2, 0, sizeof(f2));
@@ -607,6 +676,14 @@ TEST test_lsquic_fallback_proxy_and_parts(void) {
   ASSERT(http_lsquic_send(ctx, &req, &res) != C_ABSTRACT_HTTP_SUCCESS);
   g_mock_alloc_fail = 0;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_lsquic_send(ctx, &req, &res));
+  {
+    char *saved_url = req.url;
+    req.url = (char *)"not-a-valid-url";
+    res = (struct HttpResponse *)(size_t)1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_lsquic_send(ctx, &req, &res));
+    ASSERT(res == NULL);
+    req.url = saved_url;
+  }
   g_mock_headers_free_fail = 0;
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
 
@@ -767,10 +844,36 @@ lsq_big_read_cb(void *user_data, void *buf, size_t max_len, size_t *out_read) {
     return C_ABSTRACT_HTTP_SUCCESS;
   }
   st->calls++;
-  if (max_len > 1024) {
-    max_len = 1024;
+  if (max_len > 192) {
+    max_len = 192;
   }
   memset(buf, 'A', max_len);
+  *out_read = max_len;
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
+/**
+ * @brief Streaming upload callback emitting 512-byte chunks (>192 bytes) to
+ * test dynamic `st->tx` growth in `lsq_on_write_impl`.
+ * @param user_data Pointer to `struct lsq_chunk_state`.
+ * @param buf Destination upload buffer.
+ * @param max_len Maximum writable byte count.
+ * @param out_read Output byte count written.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
+NO_DISCARD static c_abstract_http_error_t
+lsq_over192_read_cb(void *user_data, void *buf, size_t max_len,
+                    size_t *out_read) {
+  struct lsq_chunk_state *st = (struct lsq_chunk_state *)user_data;
+  if (st->calls >= 2) {
+    *out_read = 0;
+    return C_ABSTRACT_HTTP_SUCCESS;
+  }
+  st->calls++;
+  if (max_len > 512) {
+    max_len = 512;
+  }
+  memset(buf, 'Z', max_len);
   *out_read = max_len;
   return C_ABSTRACT_HTTP_SUCCESS;
 }
@@ -849,6 +952,35 @@ TEST test_lsquic_tls_redirects_clen_and_multiplexing(void) {
   memset(&cst, 0, sizeof(cst));
   cst.abort_call = 2;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_CANCELED, http_lsquic_send(ctx, &req1, &res));
+
+  /* Streaming >192 bytes per chunk (512 * 2 = 1024 bytes) with minimal headers
+   * + OOM during dynamic buffer growth inside lsq_on_write_impl */
+  {
+    int grew_ok = 0;
+    req1.method = HTTP_POST;
+    req1.url = (char *)"https://ctl-fail.invalid:443/u";
+    req1.read_chunk = lsq_over192_read_cb;
+    req1.read_chunk_user_data = &cst;
+    req1.expected_body_len = 1024;
+    for (step = 0; step <= 120; ++step) {
+      c_abstract_http_error_t orc;
+      memset(&cst, 0, sizeof(cst));
+      g_mock_alloc_fail = 1;
+      g_mock_alloc_count = step;
+      orc = http_lsquic_send(ctx, &req1, &res);
+      g_mock_alloc_fail = 0;
+      g_mock_alloc_count = 0;
+      if (orc == C_ABSTRACT_HTTP_SUCCESS) {
+        grew_ok = 1;
+        ASSERT_EQ(1024U, res->body_len);
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
+        free(res);
+        res = NULL;
+        break;
+      }
+    }
+    ASSERT_EQ(1, grew_ok);
+  }
 
   /* 301, 307, and redirect loop */
   req1.read_chunk = NULL;
@@ -1044,6 +1176,7 @@ TEST test_lsquic_tls_redirects_clen_and_multiplexing(void) {
     {
       struct ModalityEventLoop *ext_l = NULL;
       struct HttpLoopHooks ext_h;
+      struct lsq_ext_timer_state ext_st;
       memset(&ext_h, 0, sizeof(ext_h));
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
                 http_loop_init_external(&ext_l, &ext_h));
@@ -1060,6 +1193,63 @@ TEST test_lsquic_tls_redirects_clen_and_multiplexing(void) {
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
                 c_abstract_http_test_set_loop_op_fail(0, 0));
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(ext_l));
+      ext_l = NULL;
+
+      /* External loop with add_timer + cancel_timer (run == NULL -> fallback)
+       */
+      req1.url = (char *)"https://example.com/mux-1";
+      req2.url = (char *)"https://example.com/mux-2";
+      memset(&ext_st, 0, sizeof(ext_st));
+      memset(&ext_h, 0, sizeof(ext_h));
+      ext_h.external_context = &ext_st;
+      ext_h.add_timer = lsq_mock_ext_add_timer;
+      ext_h.cancel_timer = lsq_mock_ext_cancel_timer;
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                http_loop_init_external(&ext_l, &ext_h));
+      memset(&f1, 0, sizeof(f1));
+      memset(&f2, 0, sizeof(f2));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                http_lsquic_send_multi(ctx, ext_l, &multi, futs));
+      ASSERT_EQ(1, ext_st.added);
+      ASSERT_EQ(1, ext_st.canceled);
+      ASSERT_EQ(88, ext_st.last_canceled_id);
+      ASSERT_EQ(200, f1.response->status_code);
+      ASSERT_EQ(200, f2.response->status_code);
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(f1.response));
+      free(f1.response);
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(f2.response));
+      free(f2.response);
+
+      /* External loop cancel_timer failure when run returns ERR_NOTSUP */
+      ext_st.fail_cancel = 1;
+      memset(&f1, 0, sizeof(f1));
+      memset(&f2, 0, sizeof(f2));
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+                http_lsquic_send_multi(ctx, ext_l, &multi, futs));
+      ext_st.fail_cancel = 0;
+
+      /* Fallback owned_loop timer failure after external add+cancel */
+      memset(&f1, 0, sizeof(f1));
+      memset(&f2, 0, sizeof(f2));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                c_abstract_http_test_set_loop_op_fail(4, 1));
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+                http_lsquic_send_multi(ctx, ext_l, &multi, futs));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                c_abstract_http_test_set_loop_op_fail(0, 0));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(ext_l));
+
+      /* Real caller loop where http_loop_run fails before firing timer_id */
+      memset(&f1, 0, sizeof(f1));
+      memset(&f2, 0, sizeof(f2));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                c_abstract_http_test_set_loop_op_fail(5, 0));
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+                http_lsquic_send_multi(ctx, loop, &multi, futs));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                c_abstract_http_test_set_loop_op_fail(0, 0));
+      /* Verify timer_id was canceled so subsequent http_loop_run is safe */
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_run(loop));
     }
 
     for (step = 1; step <= 5; ++step) {

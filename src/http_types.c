@@ -17,6 +17,7 @@
 #include <c_abstract_http/actor.h>
 #include <c_abstract_http/coroutine.h>
 #include <c_abstract_http/event_loop.h>
+#include <c_abstract_http/http_fs.h>
 #include <c_abstract_http/http_types.h>
 #include <c_abstract_http/log.h>
 #include <c_abstract_http/process.h>
@@ -380,6 +381,7 @@ NO_DISCARD c_abstract_http_error_t http_parts_init(struct HttpParts *parts) {
 NO_DISCARD c_abstract_http_error_t http_parts_free(struct HttpParts *parts) {
   size_t i;
   c_abstract_http_error_t first_err = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   if (parts) {
     if (parts->parts) {
       for (i = 0; i < parts->count; ++i) {
@@ -389,14 +391,20 @@ NO_DISCARD c_abstract_http_error_t http_parts_free(struct HttpParts *parts) {
         parts->parts[i].filename = NULL;
         free(parts->parts[i].content_type);
         parts->parts[i].content_type = NULL;
-        {
-          c_abstract_http_error_t rc =
-              http_headers_free(&parts->parts[i].headers);
-          if (rc != C_ABSTRACT_HTTP_SUCCESS &&
-              first_err == C_ABSTRACT_HTTP_SUCCESS) {
+        if (parts->parts[i].owns_data) {
+          free(parts->parts[i].data);
+        }
+        parts->parts[i].data = NULL;
+        parts->parts[i].data_len = 0;
+        parts->parts[i].owns_data = 0;
+        rc = http_headers_free(&parts->parts[i].headers);
+        if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+          if (first_err == C_ABSTRACT_HTTP_SUCCESS) {
             first_err = rc;
           }
+          goto next_part_free;
         }
+      next_part_free:;
       }
       free(parts->parts);
       parts->parts = NULL;
@@ -409,14 +417,15 @@ NO_DISCARD c_abstract_http_error_t http_parts_free(struct HttpParts *parts) {
     return C_ABSTRACT_HTTP_ERR_IO;
   }
 #endif
-  return first_err;
+  return (first_err != C_ABSTRACT_HTTP_SUCCESS) ? first_err : rc;
 }
 
 NO_DISCARD c_abstract_http_error_t http_request_add_part(
     struct HttpRequest *req, const char *name, const char *filename,
     const char *content_type, const void *data, size_t data_len) {
-  c_abstract_http_error_t rc;
-  struct HttpParts *p;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t rch = C_ABSTRACT_HTTP_SUCCESS;
+  struct HttpParts *p = NULL;
   if (!req || !name || (!data && data_len > 0))
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
@@ -440,39 +449,20 @@ NO_DISCARD c_abstract_http_error_t http_request_add_part(
 
   rc = c_abstract_http_strdup(name, &p->parts[p->count].name);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    c_abstract_http_error_t rch =
-        http_headers_free(&p->parts[p->count].headers);
-    if (rch != C_ABSTRACT_HTTP_SUCCESS)
-      return rch;
-    return rc;
+    goto cleanup;
   }
 
   if (filename) {
     rc = c_abstract_http_strdup(filename, &p->parts[p->count].filename);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      c_abstract_http_error_t rch;
-      free(p->parts[p->count].name);
-      p->parts[p->count].name = NULL;
-      rch = http_headers_free(&p->parts[p->count].headers);
-      if (rch != C_ABSTRACT_HTTP_SUCCESS)
-        return rch;
-      return rc;
+      goto cleanup;
     }
   }
 
   if (content_type) {
     rc = c_abstract_http_strdup(content_type, &p->parts[p->count].content_type);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      c_abstract_http_error_t rch;
-      if (p->parts[p->count].filename)
-        free(p->parts[p->count].filename);
-      free(p->parts[p->count].name);
-      p->parts[p->count].filename = NULL;
-      p->parts[p->count].name = NULL;
-      rch = http_headers_free(&p->parts[p->count].headers);
-      if (rch != C_ABSTRACT_HTTP_SUCCESS)
-        return rch;
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -482,6 +472,19 @@ NO_DISCARD c_abstract_http_error_t http_request_add_part(
 
   p->count++;
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  free(p->parts[p->count].content_type);
+  p->parts[p->count].content_type = NULL;
+  free(p->parts[p->count].filename);
+  p->parts[p->count].filename = NULL;
+  free(p->parts[p->count].name);
+  p->parts[p->count].name = NULL;
+  rch = http_headers_free(&p->parts[p->count].headers);
+  if (rch != C_ABSTRACT_HTTP_SUCCESS) {
+    return rch;
+  }
+  return rc;
 }
 
 NO_DISCARD c_abstract_http_error_t http_request_add_part_header_last(
@@ -503,7 +506,7 @@ http_request_flatten_parts(struct HttpRequest *req) {
   size_t estimated_size = 0;
   char *buffer = NULL;
   size_t pos = 0;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   if (!req || req->parts.count == 0)
     return C_ABSTRACT_HTTP_SUCCESS; /* Nothing to flatten */
@@ -571,15 +574,10 @@ http_request_flatten_parts(struct HttpRequest *req) {
     size_t written;
 
     /* Boundary start */
-    /* Note: Using sprintf directly is unsafe if we didn't pre-calc, assume size
-     * is ok */
-    /* Using safe wrapper logic */
-    /* --boundary\r\n */
     rc = sprintf_s_wrapper(&written, buffer, pos, estimated_size, "--%s\r\n",
                            boundary);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(buffer);
-      return rc;
+      goto cleanup;
     }
     pos += written;
 
@@ -588,8 +586,7 @@ http_request_flatten_parts(struct HttpRequest *req) {
                            "Content-Disposition: form-data; name=\"%s\"",
                            part->name);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(buffer);
-      return rc;
+      goto cleanup;
     }
     pos += written;
 
@@ -597,15 +594,13 @@ http_request_flatten_parts(struct HttpRequest *req) {
       rc = sprintf_s_wrapper(&written, buffer, pos, estimated_size,
                              "; filename=\"%s\"", part->filename);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(buffer);
-        return rc;
+        goto cleanup;
       }
       pos += written;
     }
     rc = sprintf_s_wrapper(&written, buffer, pos, estimated_size, "\r\n");
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(buffer);
-      return rc;
+      goto cleanup;
     }
     pos += written;
 
@@ -614,16 +609,14 @@ http_request_flatten_parts(struct HttpRequest *req) {
       rc = sprintf_s_wrapper(&written, buffer, pos, estimated_size,
                              "Content-Type: %s\r\n", part->content_type);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(buffer);
-        return rc;
+        goto cleanup;
       }
       pos += written;
     } else if (part->filename) {
       rc = sprintf_s_wrapper(&written, buffer, pos, estimated_size,
                              "Content-Type: application/octet-stream\r\n");
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(buffer);
-        return rc;
+        goto cleanup;
       }
       pos += written;
     }
@@ -634,8 +627,7 @@ http_request_flatten_parts(struct HttpRequest *req) {
       rc = sprintf_s_wrapper(&written, buffer, pos, estimated_size,
                              "%s: %s\r\n", hdr->key, hdr->value);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(buffer);
-        return rc;
+        goto cleanup;
       }
       pos += written;
     }
@@ -643,8 +635,7 @@ http_request_flatten_parts(struct HttpRequest *req) {
     /* End of headers */
     rc = sprintf_s_wrapper(&written, buffer, pos, estimated_size, "\r\n");
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(buffer);
-      return rc;
+      goto cleanup;
     }
     pos += written;
 
@@ -657,8 +648,7 @@ http_request_flatten_parts(struct HttpRequest *req) {
     /* End of part */
     rc = sprintf_s_wrapper(&written, buffer, pos, estimated_size, "\r\n");
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(buffer);
-      return rc;
+      goto cleanup;
     }
     pos += written;
   }
@@ -669,19 +659,13 @@ http_request_flatten_parts(struct HttpRequest *req) {
     rc = sprintf_s_wrapper(&written, buffer, pos, estimated_size, "--%s--\r\n",
                            boundary);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(buffer);
-      return rc;
+      goto cleanup;
     }
     pos += written;
   }
 
-  /* 4. Update Request */
-  req->body = buffer;
-  req->body_len = pos;
-
   {
     char ct[128];
-    c_abstract_http_error_t hdr_rc;
 #if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
     /* MSVC Safe Path */
     sprintf_s(ct, sizeof(ct), "multipart/form-data; boundary=%s", boundary);
@@ -690,23 +674,20 @@ http_request_flatten_parts(struct HttpRequest *req) {
     c89stringutils_snprintf(ct, sizeof(ct), "multipart/form-data; boundary=%s",
                             boundary);
 #endif
-    /* If header exists, this adds a duplicate. Typically client code shouldn't
-     * set CT if using parts. */
-    hdr_rc = http_headers_add(&req->headers, "Content-Type", ct);
-    if (hdr_rc != 0) {
-      free(buffer);
-      req->body = NULL;
-      req->body_len = 0;
-      return hdr_rc;
+    rc = http_headers_add(&req->headers, "Content-Type", ct);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup;
     }
   }
 
-  /* 5. Clear parts logic to avoid double-process (though body takes precedence)
-   */
-  /* We don't free the parts struct itself as caller might own data, but we
-   * effectively consumed it into body */
+  /* 4. Update Request */
+  req->body = buffer;
+  req->body_len = pos;
+  buffer = NULL;
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+cleanup:
+  free(buffer);
+  return rc;
 }
 
 /** @brief Initialize a cookie jar */
@@ -1304,19 +1285,17 @@ NO_DISCARD c_abstract_http_error_t http_client_init(struct HttpClient *client) {
 
 /** @brief Free an HTTP client */
 NO_DISCARD c_abstract_http_error_t http_client_free(struct HttpClient *client) {
+  c_abstract_http_error_t rc;
   if (!client)
     return C_ABSTRACT_HTTP_SUCCESS;
 
-  {
-    c_abstract_http_error_t rc = http_config_free(&client->config);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS)
-      return rc;
-  }
+  free(client->base_url);
+  client->base_url = NULL;
 
-  if (client->base_url) {
-    free(client->base_url);
-    client->base_url = NULL;
-  }
+  rc = http_config_free(&client->config);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS)
+    return rc;
+
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -1343,26 +1322,26 @@ NO_DISCARD c_abstract_http_error_t http_request_init(struct HttpRequest *req) {
 
 /** @brief Free an HTTP request structure */
 NO_DISCARD c_abstract_http_error_t http_request_free(struct HttpRequest *req) {
+  c_abstract_http_error_t rch = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t rcp = C_ABSTRACT_HTTP_SUCCESS;
   if (!req)
     return C_ABSTRACT_HTTP_SUCCESS;
-  if (req->url) {
-    free(req->url);
-    req->url = NULL;
+  free(req->url);
+  req->url = NULL;
+  free(req->body);
+  req->body = NULL;
+  req->body_len = 0;
+  rch = http_headers_free(&req->headers);
+  if (rch != C_ABSTRACT_HTTP_SUCCESS) {
+    goto free_req_parts;
   }
-  if (req->body) {
-    free(req->body);
-    req->body = NULL;
+free_req_parts:;
+  rcp = http_parts_free(&req->parts);
+  if (rcp != C_ABSTRACT_HTTP_SUCCESS) {
+    return (rch != C_ABSTRACT_HTTP_SUCCESS) ? rch : rcp;
   }
-  {
-    c_abstract_http_error_t rch = http_headers_free(&req->headers);
-
-    if (rch != C_ABSTRACT_HTTP_SUCCESS)
-      return rch;
-  }
-  {
-    c_abstract_http_error_t rcp = http_parts_free(&req->parts);
-    if (rcp != C_ABSTRACT_HTTP_SUCCESS)
-      return rcp;
+  if (rch != C_ABSTRACT_HTTP_SUCCESS) {
+    return rch;
   }
   return C_ABSTRACT_HTTP_SUCCESS;
 }
@@ -1587,8 +1566,13 @@ NO_DISCARD c_abstract_http_error_t http_future_free(struct HttpFuture *future) {
     struct HttpResponse *r = future->response;
     future->response = NULL;
     rrc = http_response_free(r);
+    if (rrc != C_ABSTRACT_HTTP_SUCCESS) {
+      free(r);
+      goto free_future_state;
+    }
     free(r);
   }
+free_future_state:;
   if (math_find_future_state(future->internal_state, &st)) {
     struct HttpFutureState **pp = &g_active_future_states;
     c_abstract_http_error_t rc;
@@ -1601,10 +1585,11 @@ NO_DISCARD c_abstract_http_error_t http_future_free(struct HttpFuture *future) {
     }
     future->internal_state = NULL;
     rc = sync_pair_free(st->cond, st->mutex);
-    free(st);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      free(st);
       return rc;
     }
+    free(st);
     return rrc;
   }
   future->internal_state = NULL;
@@ -1942,8 +1927,9 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_password_grant(
     struct HttpRequest *req, const char *token_endpoint_url,
     const char *username, const char *password, const char *client_id,
     const char *client_secret, const char *scope) {
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   size_t body_len = 0;
+  char *url = NULL;
   char *body = NULL;
   char *p = NULL;
   const char *grant_type = "password";
@@ -1951,19 +1937,10 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_password_grant(
   if (!req || !token_endpoint_url || !username || !password)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
-  req->url = NULL;
-  rc = c_abstract_http_strdup(token_endpoint_url, &req->url);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
-
-  req->method = HTTP_POST;
-  req->ws_ctx = NULL;
-  req->sse_ctx = NULL;
-
-  rc = http_headers_add(&req->headers, "Content-Type",
-                        "application/x-www-form-urlencoded");
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
+  rc = c_abstract_http_strdup(token_endpoint_url, &url);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
 
   /* Calculate length */
   body_len += 11 + math_urlencode_len(grant_type); /* grant_type=... */
@@ -1978,8 +1955,10 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_password_grant(
     body_len += 7 + math_urlencode_len(scope); /* &scope=... */
 
   body = (char *)malloc(body_len + 1);
-  if (!body)
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+  if (!body) {
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
+  }
 
   p = body;
   /* grant_type=password */
@@ -1987,8 +1966,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_password_grant(
   p += 11;
   rc = urlencode_append(&p, grant_type);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   /* &username=... */
@@ -1996,8 +1974,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_password_grant(
   p += 10;
   rc = urlencode_append(&p, username);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   /* &password=... */
@@ -2005,8 +1982,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_password_grant(
   p += 10;
   rc = urlencode_append(&p, password);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   if (client_id) {
@@ -2014,8 +1990,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_password_grant(
     p += 11;
     rc = urlencode_append(&p, client_id);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2024,8 +1999,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_password_grant(
     p += 15;
     rc = urlencode_append(&p, client_secret);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2034,16 +2008,33 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_password_grant(
     p += 7;
     rc = urlencode_append(&p, scope);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
   *p = '\0';
-  req->body = body;
-  req->body_len = body_len;
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+  rc = http_headers_add(&req->headers, "Content-Type",
+                        "application/x-www-form-urlencoded");
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  free(req->url);
+  free(req->body);
+  req->url = url;
+  url = NULL;
+  req->body = body;
+  body = NULL;
+  req->body_len = body_len;
+  req->method = HTTP_POST;
+  req->ws_ctx = NULL;
+  req->sse_ctx = NULL;
+
+cleanup:
+  free(url);
+  free(body);
+  return rc;
 }
 
 /** @brief Initialize an OAuth2 Refresh Token grant request */
@@ -2051,8 +2042,9 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_refresh_token_grant(
     struct HttpRequest *req, const char *token_endpoint_url,
     const char *refresh_token, const char *client_id, const char *client_secret,
     const char *scope) {
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   size_t body_len = 0;
+  char *url = NULL;
   char *body = NULL;
   char *p = NULL;
   const char *grant_type = "refresh_token";
@@ -2060,19 +2052,10 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_refresh_token_grant(
   if (!req || !token_endpoint_url || !refresh_token)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
-  req->url = NULL;
-  rc = c_abstract_http_strdup(token_endpoint_url, &req->url);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
-
-  req->method = HTTP_POST;
-  req->ws_ctx = NULL;
-  req->sse_ctx = NULL;
-
-  rc = http_headers_add(&req->headers, "Content-Type",
-                        "application/x-www-form-urlencoded");
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
+  rc = c_abstract_http_strdup(token_endpoint_url, &url);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
 
   /* Calculate length */
   body_len += 11 + math_urlencode_len(grant_type);    /* grant_type=... */
@@ -2086,8 +2069,10 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_refresh_token_grant(
     body_len += 7 + math_urlencode_len(scope); /* &scope=... */
 
   body = (char *)malloc(body_len + 1);
-  if (!body)
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+  if (!body) {
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
+  }
 
   p = body;
   /* grant_type=refresh_token */
@@ -2095,8 +2080,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_refresh_token_grant(
   p += 11;
   rc = urlencode_append(&p, grant_type);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   /* &refresh_token=... */
@@ -2104,8 +2088,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_refresh_token_grant(
   p += 15;
   rc = urlencode_append(&p, refresh_token);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   if (client_id) {
@@ -2113,8 +2096,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_refresh_token_grant(
     p += 11;
     rc = urlencode_append(&p, client_id);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2123,8 +2105,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_refresh_token_grant(
     p += 15;
     rc = urlencode_append(&p, client_secret);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2133,16 +2114,33 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_refresh_token_grant(
     p += 7;
     rc = urlencode_append(&p, scope);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
   *p = '\0';
-  req->body = body;
-  req->body_len = body_len;
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+  rc = http_headers_add(&req->headers, "Content-Type",
+                        "application/x-www-form-urlencoded");
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  free(req->url);
+  free(req->body);
+  req->url = url;
+  url = NULL;
+  req->body = body;
+  body = NULL;
+  req->body_len = body_len;
+  req->method = HTTP_POST;
+  req->ws_ctx = NULL;
+  req->sse_ctx = NULL;
+
+cleanup:
+  free(url);
+  free(body);
+  return rc;
 }
 
 /** @brief Initialize an OAuth2 Authorization Code grant request */
@@ -2151,8 +2149,9 @@ http_request_init_oauth2_authorization_code_grant(
     struct HttpRequest *req, const char *token_endpoint_url, const char *code,
     const char *redirect_uri, const char *client_id, const char *client_secret,
     const char *code_verifier) {
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   size_t body_len = 0;
+  char *url = NULL;
   char *body = NULL;
   char *p = NULL;
   const char *grant_type = "authorization_code";
@@ -2160,19 +2159,10 @@ http_request_init_oauth2_authorization_code_grant(
   if (!req || !token_endpoint_url || !code)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
-  req->url = NULL;
-  rc = c_abstract_http_strdup(token_endpoint_url, &req->url);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
-
-  req->method = HTTP_POST;
-  req->ws_ctx = NULL;
-  req->sse_ctx = NULL;
-
-  rc = http_headers_add(&req->headers, "Content-Type",
-                        "application/x-www-form-urlencoded");
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
+  rc = c_abstract_http_strdup(token_endpoint_url, &url);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
 
   /* Calculate length */
   body_len += 11 + math_urlencode_len(grant_type); /* grant_type=... */
@@ -2188,8 +2178,10 @@ http_request_init_oauth2_authorization_code_grant(
     body_len += 15 + math_urlencode_len(code_verifier); /* &code_verifier=... */
 
   body = (char *)malloc(body_len + 1);
-  if (!body)
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+  if (!body) {
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
+  }
 
   p = body;
   /* grant_type=authorization_code */
@@ -2197,8 +2189,7 @@ http_request_init_oauth2_authorization_code_grant(
   p += 11;
   rc = urlencode_append(&p, grant_type);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   /* &code=... */
@@ -2206,8 +2197,7 @@ http_request_init_oauth2_authorization_code_grant(
   p += 6;
   rc = urlencode_append(&p, code);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   if (redirect_uri) {
@@ -2215,8 +2205,7 @@ http_request_init_oauth2_authorization_code_grant(
     p += 14;
     rc = urlencode_append(&p, redirect_uri);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2225,8 +2214,7 @@ http_request_init_oauth2_authorization_code_grant(
     p += 11;
     rc = urlencode_append(&p, client_id);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2235,8 +2223,7 @@ http_request_init_oauth2_authorization_code_grant(
     p += 15;
     rc = urlencode_append(&p, client_secret);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2245,16 +2232,33 @@ http_request_init_oauth2_authorization_code_grant(
     p += 15;
     rc = urlencode_append(&p, code_verifier);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
   *p = '\0';
-  req->body = body;
-  req->body_len = body_len;
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+  rc = http_headers_add(&req->headers, "Content-Type",
+                        "application/x-www-form-urlencoded");
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  free(req->url);
+  free(req->body);
+  req->url = url;
+  url = NULL;
+  req->body = body;
+  body = NULL;
+  req->body_len = body_len;
+  req->method = HTTP_POST;
+  req->ws_ctx = NULL;
+  req->sse_ctx = NULL;
+
+cleanup:
+  free(url);
+  free(body);
+  return rc;
 }
 
 /** @brief Initialize an OAuth2 Client Credentials grant request */
@@ -2262,8 +2266,9 @@ NO_DISCARD c_abstract_http_error_t
 http_request_init_oauth2_client_credentials_grant(
     struct HttpRequest *req, const char *token_endpoint_url,
     const char *client_id, const char *client_secret, const char *scope) {
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   size_t body_len = 0;
+  char *url = NULL;
   char *body = NULL;
   char *p = NULL;
   const char *grant_type = "client_credentials";
@@ -2271,19 +2276,10 @@ http_request_init_oauth2_client_credentials_grant(
   if (!req || !token_endpoint_url)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
-  req->url = NULL;
-  rc = c_abstract_http_strdup(token_endpoint_url, &req->url);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
-
-  req->method = HTTP_POST;
-  req->ws_ctx = NULL;
-  req->sse_ctx = NULL;
-
-  rc = http_headers_add(&req->headers, "Content-Type",
-                        "application/x-www-form-urlencoded");
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
+  rc = c_abstract_http_strdup(token_endpoint_url, &url);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
 
   /* Calculate length */
   body_len += 11 + math_urlencode_len(grant_type); /* grant_type=... */
@@ -2296,8 +2292,10 @@ http_request_init_oauth2_client_credentials_grant(
     body_len += 7 + math_urlencode_len(scope); /* &scope=... */
 
   body = (char *)malloc(body_len + 1);
-  if (!body)
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+  if (!body) {
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
+  }
 
   p = body;
   /* grant_type=client_credentials */
@@ -2305,8 +2303,7 @@ http_request_init_oauth2_client_credentials_grant(
   p += 11;
   rc = urlencode_append(&p, grant_type);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   if (client_id) {
@@ -2314,8 +2311,7 @@ http_request_init_oauth2_client_credentials_grant(
     p += 11;
     rc = urlencode_append(&p, client_id);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2324,8 +2320,7 @@ http_request_init_oauth2_client_credentials_grant(
     p += 15;
     rc = urlencode_append(&p, client_secret);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2334,24 +2329,42 @@ http_request_init_oauth2_client_credentials_grant(
     p += 7;
     rc = urlencode_append(&p, scope);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
   *p = '\0';
-  req->body = body;
-  req->body_len = body_len;
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+  rc = http_headers_add(&req->headers, "Content-Type",
+                        "application/x-www-form-urlencoded");
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  free(req->url);
+  free(req->body);
+  req->url = url;
+  url = NULL;
+  req->body = body;
+  body = NULL;
+  req->body_len = body_len;
+  req->method = HTTP_POST;
+  req->ws_ctx = NULL;
+  req->sse_ctx = NULL;
+
+cleanup:
+  free(url);
+  free(body);
+  return rc;
 }
 
 /** @brief Initialize an OAuth2 JWT Bearer grant request */
 NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_jwt_bearer_grant(
     struct HttpRequest *req, const char *token_endpoint_url,
     const char *assertion, const char *scope) {
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   size_t body_len = 0;
+  char *url = NULL;
   char *body = NULL;
   char *p = NULL;
   const char *grant_type = "urn:ietf:params:oauth:grant-type:jwt-bearer";
@@ -2359,19 +2372,10 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_jwt_bearer_grant(
   if (!req || !token_endpoint_url || !assertion)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
-  req->url = NULL;
-  rc = c_abstract_http_strdup(token_endpoint_url, &req->url);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
-
-  req->method = HTTP_POST;
-  req->ws_ctx = NULL;
-  req->sse_ctx = NULL;
-
-  rc = http_headers_add(&req->headers, "Content-Type",
-                        "application/x-www-form-urlencoded");
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
+  rc = c_abstract_http_strdup(token_endpoint_url, &url);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
 
   /* Calculate length */
   body_len += 11 + math_urlencode_len(grant_type); /* grant_type=... */
@@ -2381,8 +2385,10 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_jwt_bearer_grant(
     body_len += 7 + math_urlencode_len(scope); /* &scope=... */
 
   body = (char *)malloc(body_len + 1);
-  if (!body)
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+  if (!body) {
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
+  }
 
   p = body;
   /* grant_type=... */
@@ -2390,8 +2396,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_jwt_bearer_grant(
   p += 11;
   rc = urlencode_append(&p, grant_type);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   /* &assertion=... */
@@ -2399,8 +2404,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_jwt_bearer_grant(
   p += 11;
   rc = urlencode_append(&p, assertion);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   if (scope) {
@@ -2408,59 +2412,70 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_jwt_bearer_grant(
     p += 7;
     rc = urlencode_append(&p, scope);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
   *p = '\0';
-  req->body = body;
-  req->body_len = body_len;
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+  rc = http_headers_add(&req->headers, "Content-Type",
+                        "application/x-www-form-urlencoded");
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  free(req->url);
+  free(req->body);
+  req->url = url;
+  url = NULL;
+  req->body = body;
+  body = NULL;
+  req->body_len = body_len;
+  req->method = HTTP_POST;
+  req->ws_ctx = NULL;
+  req->sse_ctx = NULL;
+
+cleanup:
+  free(url);
+  free(body);
+  return rc;
 }
 
+/** @brief Initialize an OAuth2 Device Authorization request */
 NO_DISCARD c_abstract_http_error_t
 http_request_init_oauth2_device_authorization_request(
     struct HttpRequest *req, const char *device_endpoint_url,
     const char *client_id, const char *scope) {
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   size_t body_len = 0;
+  char *url = NULL;
   char *body = NULL;
   char *p = NULL;
 
   if (!req || !device_endpoint_url || !client_id)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
-  req->url = NULL;
-  rc = c_abstract_http_strdup(device_endpoint_url, &req->url);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
-
-  req->method = HTTP_POST;
-  req->ws_ctx = NULL;
-  req->sse_ctx = NULL;
-
-  rc = http_headers_add(&req->headers, "Content-Type",
-                        "application/x-www-form-urlencoded");
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
+  rc = c_abstract_http_strdup(device_endpoint_url, &url);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
 
   body_len += 10 + math_urlencode_len(client_id); /* client_id=... */
   if (scope)
     body_len += 7 + math_urlencode_len(scope); /* &scope=... */
 
   body = (char *)malloc(body_len + 1);
-  if (!body)
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+  if (!body) {
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
+  }
 
   p = body;
   memcpy(p, "client_id=", 10);
   p += 10;
   rc = urlencode_append(&p, client_id);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   if (scope) {
@@ -2468,16 +2483,33 @@ http_request_init_oauth2_device_authorization_request(
     p += 7;
     rc = urlencode_append(&p, scope);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
   *p = '\0';
-  req->body = body;
-  req->body_len = body_len;
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+  rc = http_headers_add(&req->headers, "Content-Type",
+                        "application/x-www-form-urlencoded");
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  free(req->url);
+  free(req->body);
+  req->url = url;
+  url = NULL;
+  req->body = body;
+  body = NULL;
+  req->body_len = body_len;
+  req->method = HTTP_POST;
+  req->ws_ctx = NULL;
+  req->sse_ctx = NULL;
+
+cleanup:
+  free(url);
+  free(body);
+  return rc;
 }
 
 /** @brief Initialize an OAuth2 Device Access Token poll request */
@@ -2485,8 +2517,9 @@ NO_DISCARD c_abstract_http_error_t
 http_request_init_oauth2_device_access_token_request(
     struct HttpRequest *req, const char *token_endpoint_url,
     const char *client_id, const char *device_code) {
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   size_t body_len = 0;
+  char *url = NULL;
   char *body = NULL;
   char *p = NULL;
   const char *grant_type = "urn:ietf:params:oauth:grant-type:device_code";
@@ -2494,58 +2527,66 @@ http_request_init_oauth2_device_access_token_request(
   if (!req || !token_endpoint_url || !client_id || !device_code)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
-  req->url = NULL;
-  rc = c_abstract_http_strdup(token_endpoint_url, &req->url);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
-
-  req->method = HTTP_POST;
-  req->ws_ctx = NULL;
-  req->sse_ctx = NULL;
-
-  rc = http_headers_add(&req->headers, "Content-Type",
-                        "application/x-www-form-urlencoded");
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
+  rc = c_abstract_http_strdup(token_endpoint_url, &url);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
 
   body_len += 11 + math_urlencode_len(grant_type);  /* grant_type=... */
   body_len += 11 + math_urlencode_len(client_id);   /* &client_id=... */
   body_len += 13 + math_urlencode_len(device_code); /* &device_code=... */
 
   body = (char *)malloc(body_len + 1);
-  if (!body)
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+  if (!body) {
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
+  }
 
   p = body;
   memcpy(p, "grant_type=", 11);
   p += 11;
   rc = urlencode_append(&p, grant_type);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   memcpy(p, "&client_id=", 11);
   p += 11;
   rc = urlencode_append(&p, client_id);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   memcpy(p, "&device_code=", 13);
   p += 13;
   rc = urlencode_append(&p, device_code);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   *p = '\0';
-  req->body = body;
-  req->body_len = body_len;
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+  rc = http_headers_add(&req->headers, "Content-Type",
+                        "application/x-www-form-urlencoded");
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  free(req->url);
+  free(req->body);
+  req->url = url;
+  url = NULL;
+  req->body = body;
+  body = NULL;
+  req->body_len = body_len;
+  req->method = HTTP_POST;
+  req->ws_ctx = NULL;
+  req->sse_ctx = NULL;
+
+cleanup:
+  free(url);
+  free(body);
+  return rc;
 }
 
 /** @brief Initialize an OAuth2 Token Revocation request */
@@ -2553,27 +2594,19 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_token_revocation(
     struct HttpRequest *req, const char *revocation_endpoint_url,
     const char *token, const char *token_type_hint, const char *client_id,
     const char *client_secret) {
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   size_t body_len = 0;
+  char *url = NULL;
   char *body = NULL;
   char *p = NULL;
 
   if (!req || !revocation_endpoint_url || !token)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
-  req->url = NULL;
-  rc = c_abstract_http_strdup(revocation_endpoint_url, &req->url);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
-
-  req->method = HTTP_POST;
-  req->ws_ctx = NULL;
-  req->sse_ctx = NULL;
-
-  rc = http_headers_add(&req->headers, "Content-Type",
-                        "application/x-www-form-urlencoded");
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
+  rc = c_abstract_http_strdup(revocation_endpoint_url, &url);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
 
   body_len += 6 + math_urlencode_len(token); /* token=... */
 
@@ -2586,16 +2619,17 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_token_revocation(
     body_len += 15 + math_urlencode_len(client_secret); /* &client_secret=... */
 
   body = (char *)malloc(body_len + 1);
-  if (!body)
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+  if (!body) {
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
+  }
 
   p = body;
   memcpy(p, "token=", 6);
   p += 6;
   rc = urlencode_append(&p, token);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   if (token_type_hint) {
@@ -2603,8 +2637,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_token_revocation(
     p += 17;
     rc = urlencode_append(&p, token_type_hint);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2613,8 +2646,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_token_revocation(
     p += 11;
     rc = urlencode_append(&p, client_id);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2623,16 +2655,33 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_token_revocation(
     p += 15;
     rc = urlencode_append(&p, client_secret);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
   *p = '\0';
-  req->body = body;
-  req->body_len = body_len;
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+  rc = http_headers_add(&req->headers, "Content-Type",
+                        "application/x-www-form-urlencoded");
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  free(req->url);
+  free(req->body);
+  req->url = url;
+  url = NULL;
+  req->body = body;
+  body = NULL;
+  req->body_len = body_len;
+  req->method = HTTP_POST;
+  req->ws_ctx = NULL;
+  req->sse_ctx = NULL;
+
+cleanup:
+  free(url);
+  free(body);
+  return rc;
 }
 
 /** @brief Initialize an OAuth2 Token Introspection request */
@@ -2640,27 +2689,19 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_token_introspection(
     struct HttpRequest *req, const char *introspection_endpoint_url,
     const char *token, const char *token_type_hint, const char *client_id,
     const char *client_secret) {
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   size_t body_len = 0;
+  char *url = NULL;
   char *body = NULL;
   char *p = NULL;
 
   if (!req || !introspection_endpoint_url || !token)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
-  req->url = NULL;
-  rc = c_abstract_http_strdup(introspection_endpoint_url, &req->url);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
-
-  req->method = HTTP_POST;
-  req->ws_ctx = NULL;
-  req->sse_ctx = NULL;
-
-  rc = http_headers_add(&req->headers, "Content-Type",
-                        "application/x-www-form-urlencoded");
-  if (rc != C_ABSTRACT_HTTP_SUCCESS)
-    return rc;
+  rc = c_abstract_http_strdup(introspection_endpoint_url, &url);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
 
   body_len += 6 + math_urlencode_len(token); /* token=... */
 
@@ -2673,16 +2714,17 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_token_introspection(
     body_len += 15 + math_urlencode_len(client_secret); /* &client_secret=... */
 
   body = (char *)malloc(body_len + 1);
-  if (!body)
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+  if (!body) {
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
+  }
 
   p = body;
   memcpy(p, "token=", 6);
   p += 6;
   rc = urlencode_append(&p, token);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(body);
-    return rc;
+    goto cleanup;
   }
 
   if (token_type_hint) {
@@ -2690,8 +2732,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_token_introspection(
     p += 17;
     rc = urlencode_append(&p, token_type_hint);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2700,8 +2741,7 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_token_introspection(
     p += 11;
     rc = urlencode_append(&p, client_id);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2710,16 +2750,33 @@ NO_DISCARD c_abstract_http_error_t http_request_init_oauth2_token_introspection(
     p += 15;
     rc = urlencode_append(&p, client_secret);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(body);
-      return rc;
+      goto cleanup;
     }
   }
 
   *p = '\0';
-  req->body = body;
-  req->body_len = body_len;
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+  rc = http_headers_add(&req->headers, "Content-Type",
+                        "application/x-www-form-urlencoded");
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  free(req->url);
+  free(req->body);
+  req->url = url;
+  url = NULL;
+  req->body = body;
+  body = NULL;
+  req->body_len = body_len;
+  req->method = HTTP_POST;
+  req->ws_ctx = NULL;
+  req->sse_ctx = NULL;
+
+cleanup:
+  free(url);
+  free(body);
+  return rc;
 }
 
 /** @brief Build an OAuth2 Authorization URL */
@@ -2949,12 +3006,13 @@ NO_DISCARD static c_abstract_http_error_t
 parse_oauth2_redirect_payload(const char *input, int require_http_get,
                               char **out_code, char **out_state,
                               char **out_error, char **out_error_desc) {
-  const char *p;
-  c_abstract_http_error_t rc;
+  const char *p = NULL;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   if (require_http_get || strncmp(input, "GET ", 4) == 0) {
     if (strncmp(input, "GET ", 4) != 0) {
-      return C_ABSTRACT_HTTP_ERR_INVAL;
+      rc = C_ABSTRACT_HTTP_ERR_INVAL;
+      goto cleanup;
     }
     p = input + 4;
     while (*p && *p != '?' && *p != ' ' && *p != '\r' && *p != '\n') {
@@ -2971,7 +3029,8 @@ parse_oauth2_redirect_payload(const char *input, int require_http_get,
     } else if (strchr(input, '=')) {
       p = input;
     } else {
-      return C_ABSTRACT_HTTP_ERR_INVAL;
+      rc = C_ABSTRACT_HTTP_ERR_INVAL;
+      goto cleanup;
     }
   }
 
@@ -3002,7 +3061,7 @@ parse_oauth2_redirect_payload(const char *input, int require_http_get,
       *out_code = NULL;
       rc = urldecode_alloc(val, val_len, out_code);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rc;
+        goto cleanup;
       }
     } else if (key_len == 5 && strncmp(key, "state", 5) == 0 && out_state &&
                val) {
@@ -3010,7 +3069,7 @@ parse_oauth2_redirect_payload(const char *input, int require_http_get,
       *out_state = NULL;
       rc = urldecode_alloc(val, val_len, out_state);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rc;
+        goto cleanup;
       }
     } else if (key_len == 5 && strncmp(key, "error", 5) == 0 && out_error &&
                val) {
@@ -3018,7 +3077,7 @@ parse_oauth2_redirect_payload(const char *input, int require_http_get,
       *out_error = NULL;
       rc = urldecode_alloc(val, val_len, out_error);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rc;
+        goto cleanup;
       }
     } else if (key_len == 17 && strncmp(key, "error_description", 17) == 0 &&
                out_error_desc && val) {
@@ -3026,7 +3085,7 @@ parse_oauth2_redirect_payload(const char *input, int require_http_get,
       *out_error_desc = NULL;
       rc = urldecode_alloc(val, val_len, out_error_desc);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rc;
+        goto cleanup;
       }
     }
 
@@ -3035,7 +3094,26 @@ parse_oauth2_redirect_payload(const char *input, int require_http_get,
     }
   }
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+cleanup:
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    if (out_code) {
+      free(*out_code);
+      *out_code = NULL;
+    }
+    if (out_state) {
+      free(*out_state);
+      *out_state = NULL;
+    }
+    if (out_error) {
+      free(*out_error);
+      *out_error = NULL;
+    }
+    if (out_error_desc) {
+      free(*out_error_desc);
+      *out_error_desc = NULL;
+    }
+  }
+  return rc;
 }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
@@ -3298,11 +3376,13 @@ http_response_free(struct HttpResponse *res) {
     g_mock_response_free_fail--;
   } else if (g_mock_response_free_fail == 1) {
     if (res) {
+      c_abstract_http_error_t hrc;
       free(res->body);
       res->body = NULL;
       res->body_len = 0;
-      if (http_headers_free(&res->headers) != C_ABSTRACT_HTTP_SUCCESS) {
-        return C_ABSTRACT_HTTP_ERR_IO;
+      hrc = http_headers_free(&res->headers);
+      if (hrc != C_ABSTRACT_HTTP_SUCCESS) {
+        return hrc;
       }
     }
     return C_ABSTRACT_HTTP_ERR_IO;
@@ -3325,37 +3405,7 @@ http_response_free(struct HttpResponse *res) {
 /** @brief Save an HTTP response body to a file */
 NO_DISCARD c_abstract_http_error_t
 http_response_save_to_file(const struct HttpResponse *res, const char *path) {
-  FILE *f = NULL;
-  size_t written;
-
-  if (!res || !path)
-    return C_ABSTRACT_HTTP_ERR_INVAL;
-
-  if (!res->body && res->body_len > 0)
-    return C_ABSTRACT_HTTP_ERR_INVAL;
-
-#if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
-  /* MSVC Safe Path */
-  fopen_s(&f, path, "wb");
-#else
-  /* Standard POSIX / GCC Path */
-  f = fopen(path, "wb");
-#endif
-  if (!f)
-    return C_ABSTRACT_HTTP_ERR_IO;
-
-  if (res->body_len > 0) {
-    written = fwrite(res->body, 1, res->body_len, f);
-    if (written != res->body_len) {
-      fclose(f);
-      return C_ABSTRACT_HTTP_ERR_IO;
-    }
-  }
-
-  if (fclose(f) != 0)
-    return C_ABSTRACT_HTTP_ERR_IO;
-
-  return C_ABSTRACT_HTTP_SUCCESS;
+  return http_response_save_to_file_ex(res, path, 0, 0);
 }
 
 /**
@@ -3784,11 +3834,12 @@ NO_DISCARD static c_abstract_http_error_t
 http_future_complete_slot(struct HttpFuture *future, struct HttpResponse *res,
                           c_abstract_http_error_t req_rc) {
   struct HttpFutureState *st = NULL;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   if (math_find_future_state(future->internal_state, &st)) {
-    c_abstract_http_error_t rc;
     rc = abstract_http_mutex_lock(st->mutex);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS)
-      return rc;
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup;
+    }
     future->response = res;
     future->error_code = (int)req_rc;
     future->is_ready = 1;
@@ -3798,6 +3849,18 @@ http_future_complete_slot(struct HttpFuture *future, struct HttpResponse *res,
   future->error_code = (int)req_rc;
   future->is_ready = 1;
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  if (res) {
+    c_abstract_http_error_t r_rc;
+    r_rc = http_response_free(res);
+    if (r_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      free(res);
+      return r_rc;
+    }
+    free(res);
+  }
+  return rc;
 }
 
 /**
@@ -4236,8 +4299,8 @@ multi_run_message_passing(struct HttpClient *client,
     bus = owned_bus;
   }
 
-  rc = abstract_http_actor_spawn(bus, "cah_multi_worker",
-                                 multi_actor_handler_cb, NULL, &worker);
+  rc = abstract_http_actor_find_or_spawn(bus, "cah_multi_worker",
+                                         multi_actor_handler_cb, NULL, &worker);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     goto cleanup;
   }
@@ -4264,6 +4327,14 @@ multi_run_message_passing(struct HttpClient *client,
   }
 
 cleanup:
+  if (rc != C_ABSTRACT_HTTP_SUCCESS && !owned_bus && worker) {
+    c_abstract_http_error_t p_rc;
+    p_rc = abstract_http_actor_purge_messages(bus, worker);
+    if (p_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      free(items);
+      return p_rc;
+    }
+  }
   free(items);
   if (owned_bus) {
     c_abstract_http_error_t b_rc;
@@ -4299,49 +4370,54 @@ multi_ipc_finish_slot(struct HttpResponse *res, struct HttpFuture *future,
 }
 
 /**
- * @brief Close child-to-parent IPC pipe, free response if failed, and complete
- * future.
+ * @brief Wait for IPC child process (after pipes are closed) and complete
+ * future slot.
+ * @param proc Child process handle (may be NULL).
+ * @param res Response object (freed if status != SUCCESS).
+ * @param future Target future slot.
+ * @param status Accumulated IPC status.
+ * @return C_ABSTRACT_HTTP_SUCCESS or synchronization error enum.
+ */
+NO_DISCARD static c_abstract_http_error_t cah_types_ipc_wait_and_finish(
+    struct AbstractHttpProcess *proc, struct HttpResponse *res,
+    struct HttpFuture *future, c_abstract_http_error_t status) {
+  if (proc) {
+    c_abstract_http_error_t w_rc;
+    int exit_code = 0;
+    w_rc = abstract_http_process_wait_and_free(proc, &exit_code);
+    if (w_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      return multi_ipc_finish_slot(
+          res, future, status != C_ABSTRACT_HTTP_SUCCESS ? status : w_rc);
+    }
+  }
+  return multi_ipc_finish_slot(res, future, status);
+}
+
+/**
+ * @brief Close child-to-parent IPC pipe, wait for child process, and complete
+ * future slot.
+ * @param proc Child process handle (may be NULL).
  * @param c2p Child-to-parent pipe.
  * @param res Response object (freed if status != SUCCESS).
  * @param future Target future slot.
  * @param status Accumulated IPC status.
  * @return C_ABSTRACT_HTTP_SUCCESS or synchronization error enum.
  */
-NO_DISCARD static c_abstract_http_error_t
-multi_ipc_close_c2p(struct AbstractHttpIpcPipe *c2p, struct HttpResponse *res,
-                    struct HttpFuture *future, c_abstract_http_error_t status) {
+NO_DISCARD static c_abstract_http_error_t cah_types_ipc_close_c2p_and_wait(
+    struct AbstractHttpProcess *proc, struct AbstractHttpIpcPipe *c2p,
+    struct HttpResponse *res, struct HttpFuture *future,
+    c_abstract_http_error_t status) {
   c_abstract_http_error_t p_rc;
   p_rc = abstract_http_ipc_pipe_free(c2p);
   if (p_rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return multi_ipc_finish_slot(res, future, p_rc);
+    return cah_types_ipc_wait_and_finish(proc, res, future, p_rc);
   }
-  return multi_ipc_finish_slot(res, future, status);
+  return cah_types_ipc_wait_and_finish(proc, res, future, status);
 }
 
 /**
- * @brief Close both IPC pipes and complete future slot.
- * @param p2c Parent-to-child pipe.
- * @param c2p Child-to-parent pipe.
- * @param res Response object.
- * @param future Target future slot.
- * @param status Accumulated IPC status.
- * @return C_ABSTRACT_HTTP_SUCCESS or synchronization error enum.
- */
-NO_DISCARD static c_abstract_http_error_t
-multi_ipc_close_pipes(struct AbstractHttpIpcPipe *p2c,
-                      struct AbstractHttpIpcPipe *c2p, struct HttpResponse *res,
-                      struct HttpFuture *future,
-                      c_abstract_http_error_t status) {
-  c_abstract_http_error_t p_rc;
-  p_rc = abstract_http_ipc_pipe_free(p2c);
-  if (p_rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return multi_ipc_close_c2p(c2p, res, future, p_rc);
-  }
-  return multi_ipc_close_c2p(c2p, res, future, status);
-}
-
-/**
- * @brief Clean up IPC child-process and pipes, completing the future slot.
+ * @brief Clean up IPC pipes before waiting on child-process, completing the
+ * future slot.
  * @param proc Child process handle (may be NULL).
  * @param p2c Parent-to-child pipe.
  * @param c2p Child-to-parent pipe.
@@ -4357,19 +4433,14 @@ NO_DISCARD static c_abstract_http_error_t multi_ipc_cleanup_and_complete(
     struct AbstractHttpIpcPipe *c2p, char *req_buf, char *res_buf,
     struct HttpResponse *res, struct HttpFuture *future,
     c_abstract_http_error_t orig_rc) {
+  c_abstract_http_error_t p_rc;
   free(req_buf);
   free(res_buf);
-  if (proc) {
-    c_abstract_http_error_t p_rc;
-    int exit_code = 0;
-    p_rc = abstract_http_process_wait_and_free(proc, &exit_code);
-    if (p_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return multi_ipc_close_pipes(p2c, c2p, res, future,
-                                   orig_rc != C_ABSTRACT_HTTP_SUCCESS ? orig_rc
-                                                                      : p_rc);
-    }
+  p_rc = abstract_http_ipc_pipe_free(p2c);
+  if (p_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return cah_types_ipc_close_c2p_and_wait(proc, c2p, res, future, p_rc);
   }
-  return multi_ipc_close_pipes(p2c, c2p, res, future, orig_rc);
+  return cah_types_ipc_close_c2p_and_wait(proc, c2p, res, future, orig_rc);
 }
 
 /**

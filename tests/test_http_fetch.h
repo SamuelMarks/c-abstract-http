@@ -38,6 +38,8 @@ c_abstract_http_test_fetch_method_str(enum HttpMethod method,
     !defined(DOS)
 NO_DISCARD extern c_abstract_http_error_t
 c_abstract_http_test_fetch_flush_pipes(void);
+NO_DISCARD extern c_abstract_http_error_t
+c_abstract_http_test_fetch_close_pipes(void);
 #endif
 #endif
 
@@ -1349,6 +1351,63 @@ fetch_test_flush_pipes_timer_cb(struct ModalityEventLoop *loop, int timer_id,
   (void)user_data;
   return c_abstract_http_test_fetch_flush_pipes();
 }
+
+/**
+ * @brief Timer callback simulating an event-loop failure while pipe slots are
+ * active.
+ * @param loop Active event loop.
+ * @param timer_id Fired timer ID.
+ * @param user_data Unused user data pointer.
+ * @return C_ABSTRACT_HTTP_ERR_CANCELED.
+ */
+NO_DISCARD static c_abstract_http_error_t
+fetch_test_fail_loop_timer_cb(struct ModalityEventLoop *loop, int timer_id,
+                              void *user_data) {
+  (void)loop;
+  (void)timer_id;
+  (void)user_data;
+  return C_ABSTRACT_HTTP_ERR_CANCELED;
+}
+
+/**
+ * @brief Timer callback stopping the event loop early while pipe slots are
+ * active.
+ * @param loop Active event loop.
+ * @param timer_id Fired timer ID.
+ * @param user_data Unused user data pointer.
+ * @return Result of http_loop_stop.
+ */
+NO_DISCARD static c_abstract_http_error_t
+fetch_test_stop_loop_timer_cb(struct ModalityEventLoop *loop, int timer_id,
+                              void *user_data) {
+  (void)timer_id;
+  (void)user_data;
+  return http_loop_stop(loop);
+}
+#endif
+
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+/**
+ * @brief External event-loop add_timer hook returning a synthetic timer ID.
+ * @param ctx External loop context.
+ * @param timeout_ms Timeout in milliseconds.
+ * @param cb Timer callback.
+ * @param user_data Callback user data.
+ * @param out_timer_id Output timer identifier.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
+NO_DISCARD static c_abstract_http_error_t
+fetch_test_ext_add_timer(void *ctx, long timeout_ms, http_timer_cb cb,
+                         void *user_data, int *out_timer_id) {
+  (void)ctx;
+  (void)timeout_ms;
+  (void)cb;
+  (void)user_data;
+  if (out_timer_id) {
+    *out_timer_id = 42;
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
 #endif
 
 /**
@@ -1577,6 +1636,180 @@ TEST test_fetch_nonblocking_pipe_multiplexing(void) {
   PASS();
 }
 
+/**
+ * @brief Regression tests for fetch env-batch cleanup, unfired timer cancel,
+ * and active non-blocking slot abort on loop failure.
+ * @return GREATEST_TEST_RES_PASS on success.
+ */
+TEST test_fetch_cleanup_and_abort_regressions(void) {
+  struct HttpTransportContext *ctx = NULL;
+  struct HttpConfig cfg;
+  struct HttpRequest req1;
+  struct HttpRequest req2;
+  struct HttpRequest req3;
+  struct HttpResponse *res = NULL;
+  struct HttpMultiRequest multi;
+  struct HttpMultiRequest bad_multi;
+  struct HttpFuture f1;
+  struct HttpFuture f2;
+  struct HttpFuture f3;
+  struct HttpFuture *futs[3];
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_fetch_global_init());
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_fetch_context_init(&ctx));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_init(&cfg));
+  cfg.verify_host = 0;
+  cfg.ca_path = (char *)"ca.pem";
+  cfg.client_cert_path = (char *)"cc.pem";
+  cfg.client_key_path = (char *)"ck.pem";
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_fetch_config_apply(ctx, &cfg));
+  cfg.ca_path = NULL;
+  cfg.client_cert_path = NULL;
+  cfg.client_key_path = NULL;
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req2));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req3));
+  req1.url = (char *)"http://127.0.0.1:8080/r1";
+  req2.url = (char *)"http://127.0.0.1:8080/r2";
+  req3.url = (char *)"http://127.0.0.1:8080/r3";
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            http_headers_add(&req1.headers, "Authorization", "Bearer tok"));
+
+  /* 1. Multi-request input validation */
+  memset(&bad_multi, 0, sizeof(bad_multi));
+  bad_multi.count = 1;
+  bad_multi.requests = NULL;
+  futs[0] = &f1;
+  futs[1] = &f2;
+  futs[2] = &f3;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_fetch_send_multi(ctx, NULL, &bad_multi, futs));
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_init(&multi));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&multi, &req1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&multi, &req2));
+  futs[1] = NULL;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_fetch_send_multi(ctx, NULL, &multi, futs));
+  futs[1] = &f2;
+  multi.requests[1] = NULL;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_fetch_send_multi(ctx, NULL, &multi, futs));
+  multi.requests[1] = &req2;
+
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+  /* 2. Mid-batch pre_env failure clears all 7 post_env variables */
+  g_mock_fetch_env_fail = 4;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_fetch_send(ctx, &req1, &res));
+  ASSERT(res == NULL);
+#if !defined(_WIN32)
+  ASSERT(getenv("SSL_NO_VERIFY_HOSTNAME") == NULL);
+  ASSERT(getenv("SSL_CA_CERT_FILE") == NULL);
+  ASSERT(getenv("SSL_CLIENT_CERT_FILE") == NULL);
+#endif
+
+  /* Mid-batch post_env failure continues clearing remaining post_env vars */
+  g_mock_fetch_env_fail = 10;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_fetch_send(ctx, &req1, &res));
+  ASSERT(res == NULL);
+  g_mock_fetch_env_fail = 0;
+#if !defined(_WIN32)
+  ASSERT(getenv("SSL_CA_CERT_FILE") == NULL);
+  ASSERT(getenv("SSL_CLIENT_CERT_FILE") == NULL);
+  ASSERT(getenv("SSL_CLIENT_KEY_FILE") == NULL);
+#endif
+
+  /* 3. Unfired timer cancelled on caller loop when http_loop_run fails */
+  {
+    struct ModalityEventLoop *loop = NULL;
+    struct ModalityEventLoop *ext_loop = NULL;
+    struct HttpLoopHooks ext_hooks;
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_init(&loop));
+    memset(&f1, 0, sizeof(f1));
+    memset(&f2, 0, sizeof(f2));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_test_set_loop_op_fail(5, 0));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+              http_fetch_send_multi(ctx, loop, &multi, futs));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_test_set_loop_op_fail(0, 0));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_tick(loop));
+    ASSERT_EQ(0, f1.is_ready);
+    ASSERT_EQ(0, f2.is_ready);
+
+    /* External loop exercises cancel_timer error path on unfired timer */
+    memset(&ext_hooks, 0, sizeof(ext_hooks));
+    ext_hooks.add_timer = fetch_test_ext_add_timer;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_loop_init_external(&ext_loop, &ext_hooks));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOTSUP,
+              http_fetch_send_multi(ctx, ext_loop, &multi, futs));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(ext_loop));
+
+#if !defined(_WIN32) && !defined(__MSDOS__) && !defined(__DOS__) &&            \
+    !defined(DOS)
+    /* 4. Active non-blocking pipe slots aborted when http_loop_run fails or
+     * stops early */
+    {
+      int tid = 0;
+      memset(&f1, 0, sizeof(f1));
+      memset(&f2, 0, sizeof(f2));
+      g_mock_fetch_stream_pipe = 2;
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                http_loop_add_timer(loop, 5, fetch_test_fail_loop_timer_cb,
+                                    NULL, &tid));
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_CANCELED,
+                http_fetch_send_multi(ctx, loop, &multi, futs));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                c_abstract_http_test_fetch_close_pipes());
+
+      memset(&f1, 0, sizeof(f1));
+      memset(&f2, 0, sizeof(f2));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                http_loop_add_timer(loop, 5, fetch_test_stop_loop_timer_cb,
+                                    NULL, &tid));
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_CANCELED,
+                http_fetch_send_multi(ctx, loop, &multi, futs));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                c_abstract_http_test_fetch_close_pipes());
+      g_mock_fetch_stream_pipe = 0;
+    }
+
+    /* 5. fetch_multi_abort_slots continues past slot-0 remove_fd failure */
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&multi, &req3));
+    req3.url = NULL;
+    memset(&f1, 0, sizeof(f1));
+    memset(&f2, 0, sizeof(f2));
+    memset(&f3, 0, sizeof(f3));
+    g_mock_fetch_stream_pipe = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_test_set_loop_op_fail(7, 0));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+              http_fetch_send_multi(ctx, loop, &multi, futs));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_test_set_loop_op_fail(0, 0));
+    g_mock_fetch_stream_pipe = 0;
+#endif
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(loop));
+  }
+#endif
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&multi));
+  req1.url = NULL;
+  req2.url = NULL;
+  req3.url = NULL;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req2));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req3));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_free(&cfg));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_fetch_context_free(ctx));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_fetch_global_cleanup());
+  PASS();
+}
+
 /** @brief Documented suite for libfetch backend */
 SUITE(http_fetch_suite) {
   RUN_TEST(test_fetch_global_lifecycle);
@@ -1592,6 +1825,7 @@ SUITE(http_fetch_suite) {
   RUN_TEST(test_fetch_proxy_auth_timeouts_and_loop);
   RUN_TEST(test_fetch_cookies_tls_headers_and_status);
   RUN_TEST(test_fetch_nonblocking_pipe_multiplexing);
+  RUN_TEST(test_fetch_cleanup_and_abort_regressions);
 }
 
 #ifdef __cplusplus

@@ -226,6 +226,15 @@ abstract_http_process_spawn(struct AbstractHttpProcess **proc,
     return C_ABSTRACT_HTTP_ERR_IO;
   }
 
+  if (parent_to_child->read_handle) {
+    CloseHandle((HANDLE)parent_to_child->read_handle);
+    parent_to_child->read_handle = NULL;
+  }
+  if (child_to_parent->write_handle) {
+    CloseHandle((HANDLE)child_to_parent->write_handle);
+    child_to_parent->write_handle = NULL;
+  }
+
   p->hProcess = piProcInfo.hProcess;
   p->hThread = piProcInfo.hThread;
   *proc = p;
@@ -253,7 +262,7 @@ NO_DISCARD c_abstract_http_error_t abstract_http_process_wait_and_free(
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   if (g_mock_waitpid_fail) {
     if (exit_code) {
-      *exit_code = (g_mock_waitpid_fail == 2) ? -1 : 0;
+      *exit_code = -1;
     }
     free(proc);
     return C_ABSTRACT_HTTP_SUCCESS;
@@ -268,8 +277,12 @@ NO_DISCARD c_abstract_http_error_t abstract_http_process_wait_and_free(
     WaitForSingleObject(proc->hProcess, 5000);
   }
   if (exit_code) {
-    GetExitCodeProcess(proc->hProcess, &dwExitCode);
-    *exit_code = (int)dwExitCode;
+    if (dwWait == WAIT_FAILED ||
+        !GetExitCodeProcess(proc->hProcess, &dwExitCode)) {
+      *exit_code = -1;
+    } else {
+      *exit_code = (int)dwExitCode;
+    }
   }
 
   if (proc->hProcess)
@@ -537,7 +550,8 @@ abstract_http_process_spawn(struct AbstractHttpProcess **proc,
 
 NO_DISCARD c_abstract_http_error_t abstract_http_process_wait_and_free(
     struct AbstractHttpProcess *proc, int *exit_code) {
-  int status;
+  int status = 0;
+  pid_t wrc;
 
   LOG_DEBUG("abstract_http_process_wait_and_free: Entering");
   if (g_process_hooks.wait_and_free) {
@@ -550,9 +564,9 @@ NO_DISCARD c_abstract_http_error_t abstract_http_process_wait_and_free(
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
 
-  waitpid(proc->pid, &status, 0);
+  wrc = waitpid(proc->pid, &status, 0);
   if (exit_code) {
-    if (WIFEXITED(status)) {
+    if (wrc > 0 && WIFEXITED(status)) {
       *exit_code = WEXITSTATUS(status);
     } else {
       *exit_code = -1;
@@ -689,7 +703,7 @@ NO_DISCARD static c_abstract_http_error_t write_str(char **p, const char *str) {
  */
 NO_DISCARD static c_abstract_http_error_t parse_int(const char **p,
                                                     const char *end, int *val) {
-  if (*p + sizeof(int) > end)
+  if ((size_t)(end - *p) < sizeof(int))
     return C_ABSTRACT_HTTP_ERR_INVAL;
   memcpy(val, *p, sizeof(int));
   *p += sizeof(int);
@@ -705,7 +719,7 @@ NO_DISCARD static c_abstract_http_error_t parse_int(const char **p,
  */
 NO_DISCARD static c_abstract_http_error_t
 parse_size(const char **p, const char *end, size_t *val) {
-  if (*p + sizeof(size_t) > end)
+  if ((size_t)(end - *p) < sizeof(size_t))
     return C_ABSTRACT_HTTP_ERR_INVAL;
   memcpy(val, *p, sizeof(size_t));
   *p += sizeof(size_t);
@@ -729,7 +743,7 @@ parse_str(const char **p, const char *end, char **str) {
     *str = NULL;
     return C_ABSTRACT_HTTP_SUCCESS;
   }
-  if (*p + len > end)
+  if ((size_t)(end - *p) < len)
     return C_ABSTRACT_HTTP_ERR_INVAL;
   *str = (char *)malloc(len + 1);
   if (!*str)
@@ -743,13 +757,16 @@ parse_str(const char **p, const char *end, char **str) {
 NO_DISCARD c_abstract_http_error_t abstract_http_ipc_serialize_request(
     const struct HttpRequest *req, char **out_buf, size_t *out_len) {
   size_t i;
+  size_t actual_body_len;
   size_t est_size = sizeof(int) + sizeof(size_t);
-  char *buf, *p;
-  c_abstract_http_error_t rc;
+  char *buf = NULL;
+  char *p = NULL;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   if (!req || !out_buf || !out_len)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
+  actual_body_len = (req->body && req->body_len > 0) ? req->body_len : 0;
   est_size += sizeof(size_t) + (req->url ? strlen(req->url) : 0);
   est_size += sizeof(size_t);
   for (i = 0; i < req->headers.count; ++i) {
@@ -760,7 +777,7 @@ NO_DISCARD c_abstract_http_error_t abstract_http_ipc_serialize_request(
                                       ? strlen(req->headers.headers[i].value)
                                       : 0);
   }
-  est_size += req->body_len;
+  est_size += actual_body_len;
 
   buf = (char *)malloc(est_size);
   if (!buf)
@@ -769,118 +786,148 @@ NO_DISCARD c_abstract_http_error_t abstract_http_ipc_serialize_request(
   p = buf;
   rc = write_int(&p, (int)req->method);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(buf);
-    return rc;
+    goto cleanup;
   }
   rc = write_str(&p, req->url);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(buf);
-    return rc;
+    goto cleanup;
   }
   rc = write_size(&p, req->headers.count);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(buf);
-    return rc;
+    goto cleanup;
   }
   for (i = 0; i < req->headers.count; ++i) {
     rc = write_str(&p, req->headers.headers[i].key);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(buf);
-      return rc;
+      goto cleanup;
     }
     rc = write_str(&p, req->headers.headers[i].value);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(buf);
-      return rc;
+      goto cleanup;
     }
   }
-  rc = write_size(&p, req->body_len);
+  rc = write_size(&p, actual_body_len);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(buf);
-    return rc;
+    goto cleanup;
   }
-  if (req->body_len > 0 && req->body) {
-    memcpy(p, req->body, req->body_len);
-    p += req->body_len;
+  if (actual_body_len > 0) {
+    memcpy(p, req->body, actual_body_len);
+    p += actual_body_len;
   }
 
   *out_buf = buf;
   *out_len = (size_t)(p - buf);
-  return C_ABSTRACT_HTTP_SUCCESS;
+  buf = NULL;
+
+cleanup:
+  free(buf);
+  return rc;
 }
 
 NO_DISCARD c_abstract_http_error_t abstract_http_ipc_deserialize_request(
     const char *buf, size_t len, struct HttpRequest *req) {
-  size_t hcount, body_len;
-  int method;
+  size_t hcount = 0;
+  size_t body_len = 0;
+  int method = 0;
   size_t i;
-  c_abstract_http_error_t rc;
-  const char *p;
-  const char *end;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+  const char *p = NULL;
+  const char *end = NULL;
 
-  if (!buf)
+  if (!buf || !req)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
-  if ((rc = http_request_init(req)) != 0)
+  rc = http_request_init(req);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS)
     return rc;
 
   p = buf;
   end = buf + len;
 
-  if ((rc = parse_int(&p, end, &method)) != 0)
-    return rc;
+  rc = parse_int(&p, end, &method);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
   req->method = (enum HttpMethod)method;
 
-  if ((rc = parse_str(&p, end, &req->url)) != 0)
-    return rc;
+  rc = parse_str(&p, end, &req->url);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
 
-  if ((rc = parse_size(&p, end, &hcount)) != 0)
-    return rc;
+  rc = parse_size(&p, end, &hcount);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
   for (i = 0; i < hcount; ++i) {
-    char *key = NULL, *value = NULL;
-    if ((rc = parse_str(&p, end, &key)) != 0 ||
-        (rc = parse_str(&p, end, &value)) != 0) {
+    char *key = NULL;
+    char *value = NULL;
+    rc = parse_str(&p, end, &key);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup;
+    }
+    rc = parse_str(&p, end, &value);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       free(key);
-      free(value);
-      return rc; /* return actual error code */
+      goto cleanup;
     }
     rc = http_headers_add(&req->headers, key, value);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       free(key);
       free(value);
-      return rc;
+      goto cleanup;
     }
     free(key);
     free(value);
   }
 
-  if ((rc = parse_size(&p, end, &body_len)) != 0)
-    return rc;
-  req->body_len = body_len;
+  rc = parse_size(&p, end, &body_len);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
   if (body_len > 0) {
-    if (p + body_len > end)
-      return C_ABSTRACT_HTTP_ERR_INVAL;
+    if ((size_t)(end - p) < body_len) {
+      rc = C_ABSTRACT_HTTP_ERR_INVAL;
+      goto cleanup;
+    }
     req->body = malloc(body_len);
-    if (!req->body)
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
+    if (!req->body) {
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
+    }
     memcpy(req->body, p, body_len);
+    req->body_len = body_len;
     p += body_len;
   } else {
     req->body = NULL;
+    req->body_len = 0;
   }
-  return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    c_abstract_http_error_t frc;
+    req->body_len = 0;
+    frc = http_request_free(req);
+    if (frc != C_ABSTRACT_HTTP_SUCCESS) {
+      return frc;
+    }
+  }
+  return rc;
 }
 
 NO_DISCARD c_abstract_http_error_t abstract_http_ipc_serialize_response(
     const struct HttpResponse *res, char **out_buf, size_t *out_len) {
   size_t i;
+  size_t actual_body_len;
   size_t est_size = sizeof(int) + sizeof(size_t);
-  char *buf, *p;
-  c_abstract_http_error_t rc;
+  char *buf = NULL;
+  char *p = NULL;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   if (!res || !out_buf || !out_len)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
+  actual_body_len = (res->body && res->body_len > 0) ? res->body_len : 0;
   est_size += sizeof(size_t);
   for (i = 0; i < res->headers.count; ++i) {
     est_size +=
@@ -890,7 +937,7 @@ NO_DISCARD c_abstract_http_error_t abstract_http_ipc_serialize_response(
                                       ? strlen(res->headers.headers[i].value)
                                       : 0);
   }
-  est_size += res->body_len;
+  est_size += actual_body_len;
 
   buf = (char *)malloc(est_size);
   if (!buf)
@@ -899,97 +946,122 @@ NO_DISCARD c_abstract_http_error_t abstract_http_ipc_serialize_response(
   p = buf;
   rc = write_int(&p, res->status_code);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(buf);
-    return rc;
+    goto cleanup;
   }
   rc = write_size(&p, res->headers.count);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(buf);
-    return rc;
+    goto cleanup;
   }
   for (i = 0; i < res->headers.count; ++i) {
     rc = write_str(&p, res->headers.headers[i].key);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(buf);
-      return rc;
+      goto cleanup;
     }
     rc = write_str(&p, res->headers.headers[i].value);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(buf);
-      return rc;
+      goto cleanup;
     }
   }
-  rc = write_size(&p, res->body_len);
+  rc = write_size(&p, actual_body_len);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(buf);
-    return rc;
+    goto cleanup;
   }
-  if (res->body_len > 0 && res->body) {
-    memcpy(p, res->body, res->body_len);
-    p += res->body_len;
+  if (actual_body_len > 0) {
+    memcpy(p, res->body, actual_body_len);
+    p += actual_body_len;
   }
 
   *out_buf = buf;
   *out_len = (size_t)(p - buf);
-  return C_ABSTRACT_HTTP_SUCCESS;
+  buf = NULL;
+
+cleanup:
+  free(buf);
+  return rc;
 }
 
 NO_DISCARD c_abstract_http_error_t abstract_http_ipc_deserialize_response(
     const char *buf, size_t len, struct HttpResponse *res) {
-  size_t hcount, body_len;
+  size_t hcount = 0;
+  size_t body_len = 0;
   size_t i;
-  c_abstract_http_error_t rc;
-  const char *p;
-  const char *end;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+  const char *p = NULL;
+  const char *end = NULL;
 
-  if (!buf)
+  if (!buf || !res)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
-  if ((rc = http_response_init(res)) != 0)
+  rc = http_response_init(res);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS)
     return rc;
 
   p = buf;
   end = buf + len;
 
-  if ((rc = parse_int(&p, end, &res->status_code)) != 0)
-    return rc;
+  rc = parse_int(&p, end, &res->status_code);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
 
-  if ((rc = parse_size(&p, end, &hcount)) != 0)
-    return rc;
+  rc = parse_size(&p, end, &hcount);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
   for (i = 0; i < hcount; ++i) {
-    char *key = NULL, *value = NULL;
-    if ((rc = parse_str(&p, end, &key)) != 0 ||
-        (rc = parse_str(&p, end, &value)) != 0) {
+    char *key = NULL;
+    char *value = NULL;
+    rc = parse_str(&p, end, &key);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup;
+    }
+    rc = parse_str(&p, end, &value);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       free(key);
-      free(value);
-      return rc; /* return actual error code */
+      goto cleanup;
     }
     rc = http_headers_add(&res->headers, key, value);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       free(key);
       free(value);
-      return rc;
+      goto cleanup;
     }
     free(key);
     free(value);
   }
 
-  if ((rc = parse_size(&p, end, &body_len)) != 0)
-    return rc;
-  res->body_len = body_len;
+  rc = parse_size(&p, end, &body_len);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
   if (body_len > 0) {
-    if (p + body_len > end)
-      return C_ABSTRACT_HTTP_ERR_INVAL;
+    if ((size_t)(end - p) < body_len) {
+      rc = C_ABSTRACT_HTTP_ERR_INVAL;
+      goto cleanup;
+    }
     res->body = malloc(body_len);
-    if (!res->body)
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
+    if (!res->body) {
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
+    }
     memcpy(res->body, p, body_len);
+    res->body_len = body_len;
     p += body_len;
   } else {
     res->body = NULL;
+    res->body_len = 0;
   }
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+cleanup:
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    c_abstract_http_error_t frc;
+    res->body_len = 0;
+    frc = http_response_free(res);
+    if (frc != C_ABSTRACT_HTTP_SUCCESS) {
+      return frc;
+    }
+  }
+  return rc;
 }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)

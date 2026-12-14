@@ -737,6 +737,33 @@ NO_DISCARD static c_abstract_http_error_t wasm_prepare_request(
 }
 
 /**
+ * @brief Free a partially constructed `HttpResponse` on error and percolate
+ * status.
+ * @param res In/out response pointer (cleared to NULL).
+ * @param orig_rc Primary error code preserved when `http_response_free`
+ * succeeds.
+ * @return `http_response_free` error if non-zero, otherwise @p orig_rc.
+ */
+NO_DISCARD static c_abstract_http_error_t
+wasm_free_failed_res(struct HttpResponse **res,
+                     c_abstract_http_error_t orig_rc) {
+  struct HttpResponse *tmp;
+  c_abstract_http_error_t free_rc;
+  if (!*res) {
+    return orig_rc;
+  }
+  tmp = *res;
+  *res = NULL;
+  free_rc = http_response_free(tmp);
+  if (free_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    free(tmp);
+    return free_rc;
+  }
+  free(tmp);
+  return orig_rc;
+}
+
+/**
  * @brief Convert a completed `emscripten_fetch_t` into an `HttpResponse`.
  * @param ctx Transport context (optional cookie jar owner).
  * @param fetch Completed fetch handle.
@@ -782,22 +809,14 @@ wasm_parse_fetch_response(const struct HttpTransportContext *ctx,
     if (req->on_chunk) {
       size_t total_len = (size_t)fetch->numBytes;
       if (total_len > streamed_offset) {
-        c_abstract_http_error_t cb_rc = req->on_chunk(
-            req->on_chunk_user_data, fetch->data + streamed_offset,
-            total_len - streamed_offset);
-        if (cb_rc != C_ABSTRACT_HTTP_SUCCESS) {
-          struct HttpResponse *tmp_cb = *res;
-          c_abstract_http_error_t free_cb_rc;
-          *res = NULL;
-          free_cb_rc = http_response_free(tmp_cb);
-          if (free_cb_rc != C_ABSTRACT_HTTP_SUCCESS) {
-            free(tmp_cb);
-            return free_cb_rc;
+        rc = req->on_chunk(req->on_chunk_user_data,
+                           fetch->data + streamed_offset,
+                           total_len - streamed_offset);
+        if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+          if (C_ABSTRACT_HTTP_ERR_NOMEM != rc) {
+            goto err_chunk_canceled;
           }
-          free(tmp_cb);
-          return (cb_rc == C_ABSTRACT_HTTP_ERR_NOMEM)
-                     ? cb_rc
-                     : C_ABSTRACT_HTTP_ERR_CANCELED;
+          goto err_res;
         }
       }
     } else {
@@ -819,7 +838,11 @@ wasm_parse_fetch_response(const struct HttpTransportContext *ctx,
     }
     if (hdrs_len > 0) {
       char *hdrs_buf = (char *)malloc(hdrs_len + 1);
-      if (hdrs_buf) {
+      if (!hdrs_buf) {
+        rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+        goto err_res;
+      }
+      {
         size_t r = 0;
         char *p;
         const char *end;
@@ -880,43 +903,50 @@ wasm_parse_fetch_response(const struct HttpTransportContext *ctx,
   }
   return C_ABSTRACT_HTTP_SUCCESS;
 
-err_res: {
-  struct HttpResponse *tmp_r = *res;
-  c_abstract_http_error_t free_rc;
-  *res = NULL;
-  free_rc = http_response_free(tmp_r);
-  if (free_rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(tmp_r);
-    return free_rc;
-  }
-  free(tmp_r);
-}
-  return rc;
+err_chunk_canceled:;
+  rc = C_ABSTRACT_HTTP_ERR_CANCELED;
+
+err_res:;
+  return wasm_free_failed_res(res, rc);
 }
 
 /**
- * @brief Close fetch handle, free temporary buffers, and percolate status.
+ * @brief Close fetch handle, free temporary buffers and failed response, and
+ * percolate status.
  * @param fetch Optional emscripten_fetch_t handle to close.
  * @param headers Allocated header pointer array.
  * @param cookie_hdr Allocated Cookie header string.
  * @param body_buffer Allocated upload body buffer.
+ * @param res In/out response pointer (freed and cleared when final status !=
+ * 0).
  * @param primary_rc Primary status to return when close succeeds.
- * @return Primary error or close error enum.
+ * @return Primary error or close/cleanup error enum.
  */
 NO_DISCARD static c_abstract_http_error_t
 wasm_cleanup_send_and_return(emscripten_fetch_t *fetch, const char **headers,
                              char *cookie_hdr, char *body_buffer,
+                             struct HttpResponse **res,
                              c_abstract_http_error_t primary_rc) {
+  c_abstract_http_error_t saved_rc = primary_rc;
+  c_abstract_http_error_t final_rc = primary_rc;
   free((void *)headers);
   free(cookie_hdr);
   free(body_buffer);
   if (fetch) {
-    c_abstract_http_error_t close_rc = wasm_fetch_close(fetch);
-    if (close_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return (primary_rc != C_ABSTRACT_HTTP_SUCCESS) ? primary_rc : close_rc;
+    final_rc = wasm_fetch_close(fetch);
+    if (final_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      if (saved_rc == C_ABSTRACT_HTTP_SUCCESS) {
+        saved_rc = final_rc;
+      }
+      goto finish_wasm_send;
     }
   }
-  return primary_rc;
+finish_wasm_send:;
+  final_rc = saved_rc;
+  if (final_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return wasm_free_failed_res(res, final_rc);
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
 }
 
 /* Perform a single HTTP request using wasm fetch. */
@@ -946,20 +976,20 @@ http_wasm_send(struct HttpTransportContext *ctx, const struct HttpRequest *req,
   rc = wasm_fetch_exec(&attr, req->url, &fetch);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     return wasm_cleanup_send_and_return(fetch, headers, cookie_hdr, body_buffer,
-                                        rc);
+                                        res, rc);
   }
   if (!fetch) {
     return wasm_cleanup_send_and_return(NULL, headers, cookie_hdr, body_buffer,
-                                        C_ABSTRACT_HTTP_ERR_IO);
+                                        res, C_ABSTRACT_HTTP_ERR_IO);
   }
   rc = wasm_parse_fetch_response(ctx, fetch, req, 0, res);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     return wasm_cleanup_send_and_return(fetch, headers, cookie_hdr, body_buffer,
-                                        rc);
+                                        res, rc);
   }
 
   return wasm_cleanup_send_and_return(fetch, headers, cookie_hdr, body_buffer,
-                                      C_ABSTRACT_HTTP_SUCCESS);
+                                      res, C_ABSTRACT_HTTP_SUCCESS);
 }
 
 /** @brief Shared coordinator for non-blocking `http_wasm_send_multi` */
@@ -968,8 +998,12 @@ struct wasm_multi_batch {
   const struct HttpTransportContext *ctx;
   /** @brief Optional event loop to notify upon batch completion */
   struct ModalityEventLoop *loop;
+  /** @brief Owned per-request slot array */
+  struct wasm_multi_slot *slots;
   /** @brief Number of still-pending async fetches */
   size_t remaining;
+  /** @brief Non-zero while `http_wasm_send_multi` is still submitting slots */
+  int submitting;
   /** @brief First error observed across requests */
   c_abstract_http_error_t first_err;
   /** @brief Wakeup error observed if loop wakeup failed */
@@ -1001,10 +1035,10 @@ struct wasm_multi_slot {
 };
 
 /**
- * @brief Settle future, decrement batch counter, close fetch, and return
- * status.
+ * @brief Settle future, decrement batch counter, close fetch, and free batch
+ * when drained asynchronously.
  * @param slot Active async slot.
- * @param fetch Fetch handle to close.
+ * @param fetch Optional fetch handle to close (may be NULL).
  * @param res Parsed response or NULL on error.
  * @param slot_rc Status enum for this slot.
  * @return Effective slot/close/wakeup error enum.
@@ -1013,8 +1047,9 @@ NO_DISCARD static c_abstract_http_error_t
 wasm_settle_async_slot(struct wasm_multi_slot *slot, emscripten_fetch_t *fetch,
                        struct HttpResponse *res,
                        c_abstract_http_error_t slot_rc) {
+  struct wasm_multi_batch *batch = slot->batch;
   c_abstract_http_error_t out_rc = slot_rc;
-  c_abstract_http_error_t close_rc;
+  c_abstract_http_error_t ret_rc = slot_rc;
 
   free((void *)slot->headers);
   slot->headers = NULL;
@@ -1023,49 +1058,53 @@ wasm_settle_async_slot(struct wasm_multi_slot *slot, emscripten_fetch_t *fetch,
   free(slot->body_buffer);
   slot->body_buffer = NULL;
 
-  close_rc = wasm_fetch_close(fetch);
-  if (close_rc != C_ABSTRACT_HTTP_SUCCESS) {
-    if (out_rc == C_ABSTRACT_HTTP_SUCCESS) {
-      out_rc = close_rc;
+  if (fetch) {
+    ret_rc = wasm_fetch_close(fetch);
+    if (ret_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      if (out_rc == C_ABSTRACT_HTTP_SUCCESS) {
+        out_rc = ret_rc;
+      }
+      goto cleanup_slot_res;
     }
+  }
+cleanup_slot_res:;
+  if (out_rc != C_ABSTRACT_HTTP_SUCCESS && res != NULL) {
+    ret_rc = wasm_free_failed_res(&res, out_rc);
+    if (ret_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      out_rc = ret_rc;
+      LOG_DEBUG("wasm_settle_async_slot: cleaned failed res (%d)", (int)out_rc);
+      goto finalize_slot_future;
+    }
+  finalize_slot_future:;
+  }
+  ret_rc = out_rc;
+  if (slot->future) {
     slot->future->response = res;
-    slot->future->error_code = out_rc;
+    slot->future->error_code = (int)out_rc;
     slot->future->is_ready = 1;
-    if (slot->batch->first_err == C_ABSTRACT_HTTP_SUCCESS) {
-      slot->batch->first_err = out_rc;
-    }
-    if (slot->batch->remaining > 0) {
-      slot->batch->remaining--;
-      if (slot->batch->remaining == 0 && slot->batch->loop) {
-        c_abstract_http_error_t wrc = http_loop_wakeup(slot->batch->loop);
-        if (wrc != C_ABSTRACT_HTTP_SUCCESS) {
-          slot->batch->wakeup_err = wrc;
-          return wrc;
-        }
-      }
-    }
-    return close_rc;
   }
-
-  slot->future->response = res;
-  slot->future->error_code = out_rc;
-  slot->future->is_ready = 1;
   if (out_rc != C_ABSTRACT_HTTP_SUCCESS &&
-      slot->batch->first_err == C_ABSTRACT_HTTP_SUCCESS) {
-    slot->batch->first_err = out_rc;
+      batch->first_err == C_ABSTRACT_HTTP_SUCCESS) {
+    batch->first_err = out_rc;
   }
 
-  if (slot->batch->remaining > 0) {
-    slot->batch->remaining--;
-    if (slot->batch->remaining == 0 && slot->batch->loop) {
-      c_abstract_http_error_t wrc = http_loop_wakeup(slot->batch->loop);
-      if (wrc != C_ABSTRACT_HTTP_SUCCESS) {
-        slot->batch->wakeup_err = wrc;
-        return wrc;
+  if (batch->remaining > 0) {
+    batch->remaining--;
+    if (batch->remaining == 0 && batch->loop) {
+      ret_rc = http_loop_wakeup(batch->loop);
+      if (ret_rc != C_ABSTRACT_HTTP_SUCCESS) {
+        batch->wakeup_err = ret_rc;
+        goto maybe_free_wasm_batch;
       }
+      ret_rc = out_rc;
     }
   }
-  return out_rc;
+maybe_free_wasm_batch:;
+  if (batch->remaining == 0 && !batch->submitting) {
+    free(batch->slots);
+    free(batch);
+  }
+  return ret_rc;
 }
 
 /**
@@ -1172,14 +1211,16 @@ static void wasm_async_onerror_cb(emscripten_fetch_t *fetch) {
 NO_DISCARD c_abstract_http_error_t http_wasm_send_multi(
     struct HttpTransportContext *ctx, struct ModalityEventLoop *loop,
     const struct HttpMultiRequest *multi, struct HttpFuture **futures) {
-  struct wasm_multi_batch batch;
-  struct wasm_multi_slot *slots;
+  struct wasm_multi_batch *batch = NULL;
+  struct wasm_multi_slot *slots = NULL;
   size_t i;
   c_abstract_http_error_t rc;
+  c_abstract_http_error_t first_err;
+  c_abstract_http_error_t wakeup_err;
   cah_cppcheck_mut_ptr((void *)ctx);
 
   LOG_DEBUG("http_wasm_send_multi: Entering");
-  if (!ctx || !multi || !futures) {
+  if (!ctx || !multi || !futures || (multi->count > 0 && !multi->requests)) {
     LOG_DEBUG("http_wasm_send_multi: Error EINVAL");
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
@@ -1190,34 +1231,43 @@ NO_DISCARD c_abstract_http_error_t http_wasm_send_multi(
     return C_ABSTRACT_HTTP_SUCCESS;
   }
 
+  batch = (struct wasm_multi_batch *)calloc(1, sizeof(*batch));
+  if (!batch) {
+    return C_ABSTRACT_HTTP_ERR_NOMEM;
+  }
   slots = (struct wasm_multi_slot *)calloc(multi->count, sizeof(*slots));
   if (!slots) {
+    free(batch);
     return C_ABSTRACT_HTTP_ERR_NOMEM;
   }
 
-  memset(&batch, 0, sizeof(batch));
-  batch.ctx = ctx;
-  batch.loop = loop;
-  batch.remaining = multi->count;
-  batch.first_err = C_ABSTRACT_HTTP_SUCCESS;
-  batch.wakeup_err = C_ABSTRACT_HTTP_SUCCESS;
+  batch->ctx = ctx;
+  batch->loop = loop;
+  batch->slots = slots;
+  batch->remaining = multi->count;
+  batch->submitting = 1;
+  batch->first_err = C_ABSTRACT_HTTP_SUCCESS;
+  batch->wakeup_err = C_ABSTRACT_HTTP_SUCCESS;
 
   for (i = 0; i < multi->count; i++) {
     emscripten_fetch_attr_t attr;
     emscripten_fetch_t *async_handle = NULL;
+    c_abstract_http_error_t slot_err = C_ABSTRACT_HTTP_SUCCESS;
 
-    slots[i].batch = &batch;
+    slots[i].batch = batch;
     slots[i].req = multi->requests[i];
     slots[i].future = futures[i];
+
+    if (!slots[i].req || !slots[i].req->url || !slots[i].future) {
+      slot_err = C_ABSTRACT_HTTP_ERR_INVAL;
+      goto settle_failed_slot;
+    }
 
     rc = wasm_prepare_request(ctx, slots[i].req, 0, &attr, &slots[i].headers,
                               &slots[i].cookie_hdr, &slots[i].body_buffer);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      futures[i]->response = NULL;
-      futures[i]->error_code = rc;
-      futures[i]->is_ready = 1;
-      free(slots);
-      return rc;
+      slot_err = rc;
+      goto settle_failed_slot;
     }
 
     attr.userData = &slots[i];
@@ -1227,28 +1277,43 @@ NO_DISCARD c_abstract_http_error_t http_wasm_send_multi(
 
     rc = wasm_fetch_exec(&attr, slots[i].req->url, &async_handle);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free((void *)slots[i].headers);
-      free(slots[i].cookie_hdr);
-      free(slots[i].body_buffer);
-      futures[i]->response = NULL;
-      futures[i]->error_code = rc;
-      futures[i]->is_ready = 1;
-      free(slots);
-      return rc;
+      slot_err = rc;
+      goto settle_failed_slot;
     }
+#if !defined(__EMSCRIPTEN__) || defined(C_ABSTRACT_HTTP_TEST_OOM)
+    if (!slots[i].future->is_ready) {
+      if (async_handle) {
+        wasm_async_onerror_cb(async_handle);
+      } else {
+        slot_err = C_ABSTRACT_HTTP_ERR_IO;
+        goto settle_failed_slot;
+      }
+    }
+#else
     if (!async_handle) {
       LOG_DEBUG("http_wasm_send_multi: async_handle settled synchronously");
     }
-  }
-
-#if !defined(__EMSCRIPTEN__) || defined(C_ABSTRACT_HTTP_TEST_OOM)
-  free(slots);
 #endif
+    continue;
 
-  if (batch.first_err != C_ABSTRACT_HTTP_SUCCESS) {
-    return batch.first_err;
+  settle_failed_slot:
+    WASM_VOID_CB_DISPATCH(
+        wasm_settle_async_slot(&slots[i], async_handle, NULL, slot_err));
   }
-  return batch.wakeup_err;
+
+  first_err = batch->first_err;
+  wakeup_err = batch->wakeup_err;
+  rc = C_ABSTRACT_HTTP_SUCCESS;
+  batch->submitting = 0;
+  if (batch->remaining == 0) {
+    free(batch->slots);
+    free(batch);
+  }
+
+  if (first_err != C_ABSTRACT_HTTP_SUCCESS) {
+    return first_err;
+  }
+  return (wakeup_err != C_ABSTRACT_HTTP_SUCCESS) ? wakeup_err : rc;
 }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
@@ -1295,8 +1360,6 @@ wasm_helper_close_ret(emscripten_fetch_t *f,
 NO_DISCARD c_abstract_http_error_t c_abstract_http_test_wasm_helpers(void) {
   emscripten_fetch_attr_t attr;
   emscripten_fetch_t *f = NULL;
-  struct wasm_multi_batch mb;
-  struct wasm_multi_slot ms;
   struct HttpRequest req;
   struct HttpFuture fut;
   char buf[64];
@@ -1318,20 +1381,33 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_wasm_helpers(void) {
   if (g_mock_wasm_op_fail == 14) {
     emscripten_fetch_t *ef =
         (emscripten_fetch_t *)calloc(1, sizeof(emscripten_fetch_t));
+    struct wasm_multi_batch *mb = NULL;
+    struct wasm_multi_slot *ms = NULL;
     if (!ef) {
       return C_ABSTRACT_HTTP_ERR_NOMEM;
     }
-    memset(&mb, 0, sizeof(mb));
-    memset(&ms, 0, sizeof(ms));
+    mb = (struct wasm_multi_batch *)calloc(1, sizeof(*mb));
+    if (!mb) {
+      free(ef);
+      return C_ABSTRACT_HTTP_ERR_NOMEM;
+    }
+    ms = (struct wasm_multi_slot *)calloc(1, sizeof(*ms));
+    if (!ms) {
+      free(mb);
+      free(ef);
+      return C_ABSTRACT_HTTP_ERR_NOMEM;
+    }
     memset(&req, 0, sizeof(req));
     memset(&fut, 0, sizeof(fut));
-    mb.remaining = 1;
-    ms.batch = &mb;
-    ms.req = &req;
-    ms.future = &fut;
+    mb->slots = ms;
+    mb->remaining = 1;
+    mb->submitting = 0;
+    ms->batch = mb;
+    ms->req = &req;
+    ms->future = &fut;
     ef->userData = NULL;
     wasm_async_onprogress_cb(ef);
-    ef->userData = &ms;
+    ef->userData = ms;
     ef->status = 0;
     ef->readyState = 4;
     wasm_async_onerror_cb(ef);

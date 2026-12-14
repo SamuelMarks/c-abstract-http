@@ -164,6 +164,32 @@ NO_DISCARD C_ABSTRACT_HTTP_API c_abstract_http_error_t
 abstract_http_actor_get_name(const struct AbstractHttpActor *actor,
                              const char **name);
 
+/**
+ * @brief Reuse an existing actor matching @p name on @p bus or spawn a new one.
+ * @param[in] bus The bus handle.
+ * @param[in] name The human-readable name of the actor to find or spawn.
+ * @param[in] handler The callback function for incoming messages.
+ * @param[in] state Arbitrary state payload attached to the actor.
+ * @param[out] actor Pointer to receive the found or newly spawned actor handle.
+ * @return C_ABSTRACT_HTTP_SUCCESS on success, or an error code on failure.
+ */
+NO_DISCARD C_ABSTRACT_HTTP_API c_abstract_http_error_t
+abstract_http_actor_find_or_spawn(struct AbstractHttpMessageBus *bus,
+                                  const char *name,
+                                  abstract_http_actor_handler_cb handler,
+                                  void *state,
+                                  struct AbstractHttpActor **actor);
+
+/**
+ * @brief Remove and free all pending queued messages targeting @p actor.
+ * @param[in] bus The bus handle.
+ * @param[in] actor The target receiver actor whose queued messages are dropped.
+ * @return C_ABSTRACT_HTTP_SUCCESS on success, or an error code on failure.
+ */
+NO_DISCARD C_ABSTRACT_HTTP_API c_abstract_http_error_t
+abstract_http_actor_purge_messages(struct AbstractHttpMessageBus *bus,
+                                   const struct AbstractHttpActor *actor);
+
 #ifdef __cplusplus
 }
 #endif /* __cplusplus */

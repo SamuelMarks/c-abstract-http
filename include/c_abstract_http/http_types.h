@@ -282,6 +282,7 @@ struct HttpPart {
   struct HttpHeaders headers; /**< Optional per-part headers */
   void *data;                 /**< Pointer to data buffer */
   size_t data_len;            /**< Length of data buffer */
+  int owns_data; /**< 1 if data buffer is heap-owned by part, 0 if borrowed */
 };
 
 /**

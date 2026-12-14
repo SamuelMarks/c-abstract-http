@@ -326,3 +326,90 @@ NO_DISCARD c_abstract_http_error_t abstract_http_actor_get_name(
   LOG_DEBUG("abstract_http_actor_get_name: Success");
   return C_ABSTRACT_HTTP_SUCCESS;
 }
+
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+/** @brief Fault-injection flag for abstract_http_actor_purge_messages tests */
+static int g_mock_actor_purge_fail = 0;
+
+/**
+ * @brief Configure test-only fault injection for actor message purging.
+ * @param[in] v Non-zero to fail the next purge call with
+ * C_ABSTRACT_HTTP_ERR_IO.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
+NO_DISCARD C_ABSTRACT_HTTP_API c_abstract_http_error_t
+c_abstract_http_test_set_actor_purge_fail(int v);
+
+NO_DISCARD C_ABSTRACT_HTTP_API c_abstract_http_error_t
+c_abstract_http_test_set_actor_purge_fail(int v) {
+  g_mock_actor_purge_fail = v;
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+#endif
+
+NO_DISCARD c_abstract_http_error_t abstract_http_actor_find_or_spawn(
+    struct AbstractHttpMessageBus *bus, const char *name,
+    abstract_http_actor_handler_cb handler, void *state,
+    struct AbstractHttpActor **actor) {
+  size_t i;
+
+  LOG_DEBUG("abstract_http_actor_find_or_spawn: Entering");
+  if (g_actor_hooks.actor_spawn) {
+    LOG_DEBUG("abstract_http_actor_find_or_spawn: Hooking");
+    return g_actor_hooks.actor_spawn(bus, name, handler, state, actor);
+  }
+  if (!bus || !name || !handler || !actor) {
+    LOG_DEBUG("abstract_http_actor_find_or_spawn: Error EINVAL");
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  for (i = 0; i < bus->actor_count; ++i) {
+    if (strcmp(bus->actors[i]->name, name) == 0) {
+      bus->actors[i]->handler = handler;
+      bus->actors[i]->state = state;
+      *actor = bus->actors[i];
+      LOG_DEBUG("abstract_http_actor_find_or_spawn: Reusing existing actor");
+      return C_ABSTRACT_HTTP_SUCCESS;
+    }
+  }
+  return abstract_http_actor_spawn(bus, name, handler, state, actor);
+}
+
+NO_DISCARD c_abstract_http_error_t abstract_http_actor_purge_messages(
+    struct AbstractHttpMessageBus *bus, const struct AbstractHttpActor *actor) {
+  struct MessageNode *cur;
+  struct MessageNode *prev = NULL;
+
+  LOG_DEBUG("abstract_http_actor_purge_messages: Entering");
+  if (!bus || !actor) {
+    LOG_DEBUG("abstract_http_actor_purge_messages: Error EINVAL");
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  if (g_actor_hooks.actor_send) {
+    LOG_DEBUG("abstract_http_actor_purge_messages: Hooking (no-op)");
+    return C_ABSTRACT_HTTP_SUCCESS;
+  }
+  cur = bus->head;
+  while (cur) {
+    struct MessageNode *next = cur->next;
+    if (cur->msg.receiver == actor) {
+      if (prev) {
+        prev->next = next;
+      } else {
+        bus->head = next;
+      }
+      ABSTRACT_HTTP_FREE(cur);
+    } else {
+      prev = cur;
+    }
+    cur = next;
+  }
+  bus->tail = prev;
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+  if (g_mock_actor_purge_fail) {
+    g_mock_actor_purge_fail = 0;
+    return C_ABSTRACT_HTTP_ERR_IO;
+  }
+#endif
+  LOG_DEBUG("abstract_http_actor_purge_messages: Success");
+  return C_ABSTRACT_HTTP_SUCCESS;
+}

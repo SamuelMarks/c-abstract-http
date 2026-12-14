@@ -187,6 +187,50 @@ TEST test_libevent_config_application(void) {
   config.proxy_password = NULL;
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_libevent_config_apply(ctx, &config));
 
+  /* Test TLS config validation, copying, OOM, and clearing */
+  config.client_cert_path = (char *)"cert.pem";
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_libevent_config_apply(ctx, &config));
+  config.client_cert_path = NULL;
+  config.client_key_path = (char *)"key.pem";
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_libevent_config_apply(ctx, &config));
+  config.client_key_path = NULL;
+  config.ca_buffer_len = 4;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_libevent_config_apply(ctx, &config));
+  config.ca_buffer_len = 0;
+
+  config.verify_host = 1;
+  config.ca_path = (char *)"ca.pem";
+  config.ca_buffer = (unsigned char *)"CERT";
+  config.ca_buffer_len = 4;
+  config.client_cert_path = (char *)"cert.pem";
+  config.client_key_path = (char *)"key.pem";
+  config.cert_pin_sha256 = (char *)"sha256//pin";
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_libevent_config_apply(ctx, &config));
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+  {
+    int step;
+    for (step = 0; step < 10; ++step) {
+      c_abstract_http_error_t arc;
+      g_mock_alloc_count = step;
+      g_mock_alloc_fail = 1;
+      arc = http_libevent_config_apply(ctx, &config);
+      g_mock_alloc_fail = 0;
+      g_mock_alloc_count = 0;
+      ASSERT((int)arc >= -2000 && (int)arc <= 2000);
+    }
+  }
+#endif
+  config.ca_path = NULL;
+  config.ca_buffer = NULL;
+  config.ca_buffer_len = 0;
+  config.client_cert_path = NULL;
+  config.client_key_path = NULL;
+  config.cert_pin_sha256 = NULL;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_libevent_config_apply(ctx, &config));
+
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   {
     struct HttpConfig cfg;
@@ -1301,6 +1345,21 @@ TEST test_libevent_tls_proxy_redirects_parts_and_multi(void) {
           free(res);
           res = NULL;
         }
+        for (k = 0; k < 12; ++k) {
+          g_mock_headers_free_fail = 1;
+          g_mock_alloc_count = (int)k;
+          g_mock_alloc_fail = 1;
+          xrc = http_libevent_send(ctx, &r1, &res);
+          g_mock_alloc_fail = 0;
+          g_mock_headers_free_fail = 0;
+          ASSERT(xrc != C_ABSTRACT_HTTP_SUCCESS);
+          if (res) {
+            ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
+            free(res);
+            res = NULL;
+          }
+        }
+        g_mock_alloc_count = 0;
 
         /* Redirect branches: no Location, loop + response_free_fail, rel OOM +
          * response_free_fail */
@@ -1353,8 +1412,33 @@ TEST test_libevent_tls_proxy_redirects_parts_and_multi(void) {
           }
         }
 
-        /* send_multi: NULL future, defer-once, null-done, in_hdrs OOM +
-         * response_free_fail, headers_free_fail, loop ops */
+        /* send_multi: invalid requests, NULL req, NULL future, defer-once,
+         * null-done, in_hdrs OOM + response_free_fail, headers_free_fail, loop
+         * ops */
+        {
+          struct HttpMultiRequest bad_multi;
+          struct HttpRequest *null_reqs[2];
+
+          memset(&bad_multi, 0, sizeof(bad_multi));
+          bad_multi.count = 1;
+          bad_multi.requests = NULL;
+          ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+                    http_libevent_send_multi(ctx, NULL, &bad_multi, futs));
+
+          r2.url = (char *)"http://127.0.0.1:80/m2";
+          null_reqs[0] = &r1;
+          null_reqs[1] = NULL;
+          bad_multi.count = 2;
+          bad_multi.requests = null_reqs;
+          memset(&f1, 0, sizeof(f1));
+          memset(&f2, 0, sizeof(f2));
+          ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+                    http_libevent_send_multi(ctx, NULL, &bad_multi, futs));
+          if (f1.response) {
+            ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(f1.response));
+            free(f1.response);
+          }
+        }
         r2.url = (char *)"http://127.0.0.1:80/m2";
         bad_futs[0] = NULL;
         bad_futs[1] = &f2;
@@ -1437,6 +1521,23 @@ TEST test_libevent_tls_proxy_redirects_parts_and_multi(void) {
                   c_abstract_http_test_set_loop_op_fail(1, 0));
         ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
                   http_libevent_send_multi(ctx, NULL, &multi, futs));
+        if (f1.response) {
+          ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(f1.response));
+          free(f1.response);
+        }
+        if (f2.response) {
+          ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(f2.response));
+          free(f2.response);
+        }
+
+        memset(&f1, 0, sizeof(f1));
+        memset(&f2, 0, sizeof(f2));
+        g_mock_headers_free_fail = 1;
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  c_abstract_http_test_set_loop_op_fail(2, 0));
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+                  http_libevent_send_multi(ctx, loop, &multi, futs));
+        g_mock_headers_free_fail = 0;
         if (f1.response) {
           ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(f1.response));
           free(f1.response);

@@ -24,6 +24,10 @@ extern "C" {
 #if !defined(_MSC_VER)
 #include <unistd.h>
 #endif
+#if !defined(_WIN32) && !defined(__MSDOS__) && !defined(__DOS__) &&            \
+    !defined(DOS)
+#include <fcntl.h>
+#endif
 /* clang-format on */
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
@@ -886,6 +890,7 @@ struct raw_mock_tls_cfg {
   int read_fail;
   int read_wants;
   int close_fail;
+  int *close_count_ptr;
   const char *cert_cn;
   const unsigned char *spki_der;
   size_t spki_len;
@@ -1036,6 +1041,9 @@ raw_mock_tls_read(void *session, void *buf, size_t cap, size_t *out_n,
 NO_DISCARD static c_abstract_http_error_t raw_mock_tls_close(void *session) {
   struct raw_mock_tls_sess *s = (struct raw_mock_tls_sess *)session;
   int fail = s ? s->cfg.close_fail : 0;
+  if (s && s->cfg.close_count_ptr) {
+    (*s->cfg.close_count_ptr)++;
+  }
   free(s);
   return fail ? C_ABSTRACT_HTTP_ERR_IO : C_ABSTRACT_HTTP_SUCCESS;
 }
@@ -3133,6 +3141,204 @@ TEST test_http_raw_keep_alive_pool(void) {
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_context_free(ctx));
   PASS();
 }
+
+/** @brief Regression tests for raw cleanup, fd-0 safety, and multi teardown */
+TEST test_http_raw_cleanup_regressions(void) {
+  struct HttpTransportContext *ctx = NULL;
+  struct HttpConfig cfg;
+  struct HttpRawTlsHooks hooks;
+  struct raw_mock_tls_cfg tcfg;
+  struct HttpRequest r0;
+  struct HttpRequest r1;
+  struct HttpResponse dummy_res;
+  struct HttpResponse *res = NULL;
+  struct HttpMultiRequest multi;
+  struct HttpFuture f0;
+  struct HttpFuture f1;
+  struct HttpFuture *futs[2];
+  MockServerPtr srv = NULL;
+  int port = 0;
+  int close_calls = 0;
+  char https_url[128];
+#if !defined(_WIN32) && !defined(__MSDOS__) && !defined(__DOS__) &&            \
+    !defined(DOS)
+  int stdin_was_open = (fcntl(0, F_GETFD) != -1);
+#endif
+
+  ASSERT_EQ(0, mock_server_init(&srv));
+  ASSERT_EQ(0, mock_server_start(srv));
+  port = math_mock_server_get_port(srv);
+#if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
+  sprintf_s(https_url, sizeof(https_url), "https://127.0.0.1:%d/reg", port);
+#else
+  c89stringutils_snprintf(https_url, sizeof(https_url),
+                          "https://127.0.0.1:%d/reg", port);
+#endif
+
+  memset(&tcfg, 0, sizeof(tcfg));
+  tcfg.canned_resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+  tcfg.close_count_ptr = &close_calls;
+
+  memset(&hooks, 0, sizeof(hooks));
+  hooks.provider_data = &tcfg;
+  hooks.open = raw_mock_tls_open;
+  hooks.handshake = raw_mock_tls_handshake;
+  hooks.write = raw_mock_tls_write;
+  hooks.read = raw_mock_tls_read;
+  hooks.close = raw_mock_tls_close;
+
+  /* 1. http_raw_context_free clears pooled connections even when config_free
+   * fails */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_context_init(&ctx));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_set_tls_hooks(ctx, &hooks));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_init(&cfg));
+  cfg.keep_alive_enabled = 1;
+  cfg.timeout_ms = 2000;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_config_apply(ctx, &cfg));
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&r0));
+  r0.url = https_url;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_send(ctx, &r0, &res));
+  ASSERT(res != NULL);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
+  free(res);
+  res = NULL;
+  ASSERT_EQ(0, close_calls);
+
+  g_mock_config_free_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_raw_context_free(ctx));
+  g_mock_config_free_fail = 0;
+  ctx = NULL;
+  ASSERT_EQ(1, close_calls);
+
+  /* 1b. http_raw_context_free percolates pool close failure when config_free
+   * succeeds */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_context_init(&ctx));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_set_tls_hooks(ctx, &hooks));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_config_apply(ctx, &cfg));
+  tcfg.close_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_send(ctx, &r0, &res));
+  ASSERT(res != NULL);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
+  free(res);
+  res = NULL;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_raw_context_free(ctx));
+  tcfg.close_fail = 0;
+  ctx = NULL;
+  ASSERT_EQ(2, close_calls);
+
+  /* 2. http_raw_send zeroes *res on entry even when hop + cleanup fail */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_context_init(&ctx));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_set_tls_hooks(ctx, &hooks));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_config_apply(ctx, &cfg));
+  memset(&dummy_res, 0, sizeof(dummy_res));
+  res = &dummy_res;
+  r0.url = (char *)"://bad";
+  r0.method = HTTP_POST;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            http_request_add_part(&r0, "p", "p.txt", "text/plain", "x", 1));
+  g_mock_headers_free_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_raw_send(ctx, &r0, &res));
+  g_mock_headers_free_fail = 0;
+  ASSERT(res == NULL);
+
+  /* 3. http_raw_send_multi rejects count > 0 with NULL requests */
+  memset(&multi, 0, sizeof(multi));
+  multi.count = 1;
+  multi.requests = NULL;
+  futs[0] = &f0;
+  futs[1] = &f1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_raw_send_multi(ctx, NULL, &multi, futs));
+
+  /* 4. http_raw_send_multi partial failure on slot 0 never closes fd 0 */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&r1));
+  r0.url = https_url;
+  r1.url = https_url;
+  r1.method = HTTP_POST;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            http_request_add_part(&r1, "q", "q.txt", "text/plain", "y", 1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_init(&multi));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&multi, &r0));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&multi, &r1));
+  memset(&f0, 0, sizeof(f0));
+  memset(&f1, 0, sizeof(f1));
+  tcfg.close_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_loop_op_fail(4, 0));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+            http_raw_send_multi(ctx, NULL, &multi, futs));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_loop_op_fail(0, 0));
+  tcfg.close_fail = 0;
+#if !defined(_WIN32) && !defined(__MSDOS__) && !defined(__DOS__) &&            \
+    !defined(DOS)
+  if (stdin_was_open) {
+    ASSERT(fcntl(0, F_GETFD) != -1);
+  }
+#endif
+
+  /* 5. Multi-slot cleanup continues past slot 0 teardown_io / headers_free
+   * errors */
+  close_calls = 0;
+  memset(&f0, 0, sizeof(f0));
+  memset(&f1, 0, sizeof(f1));
+  tcfg.close_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_loop_op_fail(5, 0));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+            http_raw_send_multi(ctx, NULL, &multi, futs));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_loop_op_fail(0, 0));
+  tcfg.close_fail = 0;
+  ASSERT_EQ(2, close_calls);
+
+  memset(&f0, 0, sizeof(f0));
+  memset(&f1, 0, sizeof(f1));
+  g_mock_headers_free_fail = -1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+            http_raw_send_multi(ctx, NULL, &multi, futs));
+  g_mock_headers_free_fail = 0;
+  if (f0.response) {
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(f0.response));
+    free(f0.response);
+  }
+  if (f1.response) {
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(f1.response));
+    free(f1.response);
+  }
+
+  /* 6. raw_sm_finish_slot frees non-NULL res when teardown_io fails */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&multi));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_init(&multi));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&multi, &r0));
+  memset(&f0, 0, sizeof(f0));
+  tcfg.close_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+            http_raw_send_multi(ctx, NULL, &multi, futs));
+  ASSERT_EQ(1, f0.is_ready);
+  ASSERT(f0.response == NULL);
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, f0.error_code);
+
+  memset(&f0, 0, sizeof(f0));
+  g_mock_response_free_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+            http_raw_send_multi(ctx, NULL, &multi, futs));
+  g_mock_response_free_fail = 0;
+  tcfg.close_fail = 0;
+  ASSERT_EQ(1, f0.is_ready);
+  ASSERT(f0.response == NULL);
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&multi));
+  r0.url = NULL;
+  r1.url = NULL;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&r0));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&r1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_free(&cfg));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_context_free(ctx));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, mock_server_destroy(srv));
+  PASS();
+}
 #endif
 
 SUITE(http_raw_suite) {
@@ -3148,6 +3354,7 @@ SUITE(http_raw_suite) {
   RUN_TEST(test_http_raw_features_and_coverage);
   RUN_TEST(test_http_raw_socks5_proxy);
   RUN_TEST(test_http_raw_keep_alive_pool);
+  RUN_TEST(test_http_raw_cleanup_regressions);
 #endif
 }
 

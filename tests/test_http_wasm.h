@@ -566,12 +566,19 @@ TEST test_wasm_send_failures(void) {
   g_mock_alloc_fail = 1;
   rc = http_wasm_send(ctx, &req, &res);
   g_mock_alloc_fail = 0;
-  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, rc);
-  if (res) {
-    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
-    free(res);
-    res = NULL;
-  }
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, rc);
+  ASSERT(res == NULL);
+
+  /* Dual parse failure + close failure */
+  g_mock_wasm_header_add_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_wasm_op_fail(2, 0));
+  rc = http_wasm_send(ctx, &req, &res);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_wasm_op_fail(0, 0));
+  g_mock_wasm_header_add_fail = 0;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, rc);
+  ASSERT(res == NULL);
 
   /* Simulated fetch timeout cases */
   g_mock_wasm_fetch_timeout = 2;
@@ -698,6 +705,10 @@ TEST test_wasm_send_multi(void) {
             http_wasm_send_multi(ctx, NULL, NULL, futures));
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
             http_wasm_send_multi(ctx, NULL, &multi, NULL));
+  multi.requests = NULL;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_wasm_send_multi(ctx, NULL, &multi, futures));
+  multi.requests = requests;
 
   /* Multi send without loop */
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
@@ -754,12 +765,84 @@ TEST test_wasm_send_multi(void) {
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(loop));
   }
 
-  /* Multi send with request failure */
+  /* Multi send with partial request failures across slots */
+  memset(futures[0], 0, sizeof(*futures[0]));
+  memset(futures[1], 0, sizeof(*futures[1]));
   req1.parts.count = 1;
   req1.body = NULL;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
             http_wasm_send_multi(ctx, NULL, &multi, futures));
+  ASSERT_EQ(1, futures[0]->is_ready);
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, futures[0]->error_code);
+  ASSERT(futures[0]->response == NULL);
+  ASSERT_EQ(1, futures[1]->is_ready);
+  if (futures[1]->response) {
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_response_free(futures[1]->response));
+    free(futures[1]->response);
+  }
   req1.parts.count = 0;
+
+  /* Slot 0 succeeds, slot 1 fails validation (NULL req, NULL url, NULL future,
+   * and unflattened multipart) */
+  memset(futures[0], 0, sizeof(*futures[0]));
+  memset(futures[1], 0, sizeof(*futures[1]));
+  requests[1] = NULL;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_wasm_send_multi(ctx, NULL, &multi, futures));
+  ASSERT_EQ(1, futures[0]->is_ready);
+  ASSERT_EQ(1, futures[1]->is_ready);
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, futures[1]->error_code);
+  if (futures[0]->response) {
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_response_free(futures[0]->response));
+    free(futures[0]->response);
+  }
+  requests[1] = &req2;
+
+  {
+    char *saved_url2 = req2.url;
+    req2.url = NULL;
+    memset(futures[0], 0, sizeof(*futures[0]));
+    memset(futures[1], 0, sizeof(*futures[1]));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              http_wasm_send_multi(ctx, NULL, &multi, futures));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, futures[1]->error_code);
+    if (futures[0]->response) {
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                http_response_free(futures[0]->response));
+      free(futures[0]->response);
+    }
+    req2.url = saved_url2;
+  }
+
+  {
+    struct HttpFuture *saved_f1 = futures[1];
+    futures[1] = NULL;
+    memset(futures[0], 0, sizeof(*futures[0]));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              http_wasm_send_multi(ctx, NULL, &multi, futures));
+    if (futures[0]->response) {
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                http_response_free(futures[0]->response));
+      free(futures[0]->response);
+    }
+    futures[1] = saved_f1;
+  }
+
+  memset(futures[0], 0, sizeof(*futures[0]));
+  memset(futures[1], 0, sizeof(*futures[1]));
+  req2.parts.count = 1;
+  req2.body = NULL;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_wasm_send_multi(ctx, NULL, &multi, futures));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, futures[1]->error_code);
+  if (futures[0]->response) {
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_response_free(futures[0]->response));
+    free(futures[0]->response);
+  }
+  req2.parts.count = 0;
 
   free(futures[0]);
   free(futures[1]);
@@ -953,11 +1036,14 @@ TEST test_wasm_async_timeouts_ua_and_limits(void) {
         }
         ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
                   c_abstract_http_test_set_wasm_op_fail(14, 0));
-        g_mock_alloc_fail = 1;
-        g_mock_alloc_count = 0;
-        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM,
-                  c_abstract_http_test_wasm_helpers());
-        g_mock_alloc_fail = 0;
+        for (op_i = 0; op_i < 3; ++op_i) {
+          g_mock_alloc_fail = 1;
+          g_mock_alloc_count = op_i;
+          ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM,
+                    c_abstract_http_test_wasm_helpers());
+          g_mock_alloc_fail = 0;
+          g_mock_alloc_count = 0;
+        }
         ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_test_wasm_helpers());
         ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
                   c_abstract_http_test_set_wasm_op_fail(0, 0));
@@ -1059,10 +1145,43 @@ TEST test_wasm_async_timeouts_ua_and_limits(void) {
                   c_abstract_http_test_set_wasm_op_fail(2, 0));
         ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
                   http_wasm_send_multi(ctx, wloop, &multi, futs));
-        if (f1.response) {
-          ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(f1.response));
-          free(f1.response);
-        }
+        ASSERT(f1.response == NULL);
+
+        memset(&f1, 0, sizeof(f1));
+        g_mock_wasm_fetch_timeout = 1;
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  c_abstract_http_test_set_wasm_op_fail(2, 0));
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_TIMEOUT,
+                  http_wasm_send_multi(ctx, wloop, &multi, futs));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  c_abstract_http_test_set_wasm_op_fail(0, 0));
+        g_mock_wasm_fetch_timeout = 0;
+        ASSERT(f1.response == NULL);
+
+        memset(&f1, 0, sizeof(f1));
+        g_mock_wasm_fetch_timeout = 2;
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_TIMEOUT,
+                  http_wasm_send_multi(ctx, wloop, &multi, futs));
+        ASSERT_EQ(1, f1.is_ready);
+        ASSERT(f1.response == NULL);
+
+        memset(&f1, 0, sizeof(f1));
+        g_mock_wasm_fetch_timeout = 3;
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+                  http_wasm_send_multi(ctx, wloop, &multi, futs));
+        g_mock_wasm_fetch_timeout = 0;
+        ASSERT_EQ(1, f1.is_ready);
+        ASSERT(f1.response == NULL);
+
+        memset(&f1, 0, sizeof(f1));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  c_abstract_http_test_set_wasm_op_fail(5, 0));
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+                  http_wasm_send_multi(ctx, wloop, &multi, futs));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  c_abstract_http_test_set_wasm_op_fail(0, 0));
+        ASSERT_EQ(1, f1.is_ready);
+        ASSERT(f1.response == NULL);
 
         memset(&f1, 0, sizeof(f1));
         ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,

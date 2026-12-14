@@ -741,10 +741,11 @@ http_nghttp3_context_free(struct HttpTransportContext *ctx) {
   free(ctx->proxy_host);
   ctx->proxy_host = NULL;
   rch = http_config_free(&ctx->config);
-  free(ctx);
   if (rch != C_ABSTRACT_HTTP_SUCCESS) {
+    free(ctx);
     return rch;
   }
+  free(ctx);
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -1391,6 +1392,12 @@ ngh3_real_free_sess(struct HttpTransportContext *ctx, ngtcp2_conn *qconn,
   struct ngh3_real_udp_sess *s =
       (struct ngh3_real_udp_sess *)ctx->active_real_sess;
   ctx->active_real_sess = NULL;
+  if (!h3conn && s) {
+    h3conn = s->h3conn;
+  }
+  if (!qconn && s) {
+    qconn = s->qconn;
+  }
   if (h3conn) {
     nghttp3_conn_del(h3conn);
   }
@@ -1398,13 +1405,16 @@ ngh3_real_free_sess(struct HttpTransportContext *ctx, ngtcp2_conn *qconn,
     ngtcp2_conn_del(qconn);
   }
   if (s) {
+    s->h3conn = NULL;
+    s->qconn = NULL;
 #if defined(CAH_NGTCP2_HAVE_OSSL)
+    if (s->ossl_ctx) {
+      ngtcp2_crypto_ossl_ctx_del(s->ossl_ctx);
+      s->ossl_ctx = NULL;
+    }
     if (s->ssl) {
       SSL_set_app_data(s->ssl, NULL);
       SSL_free(s->ssl);
-    }
-    if (s->ossl_ctx) {
-      ngtcp2_crypto_ossl_ctx_del(s->ossl_ctx);
     }
     if (s->ssl_ctx) {
       SSL_CTX_free(s->ssl_ctx);
@@ -2020,181 +2030,167 @@ ngh3_open_h3_session(struct HttpTransportContext *ctx, const char *conn_host,
   int64_t ctrl_id = 0;
   int64_t qenc_id = 0;
   int64_t qdec_id = 0;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
+    defined(C_ABSTRACT_HTTP_HAVE_REAL_NGHTTP3)
+  struct addrinfo hints;
+  struct addrinfo *ai = NULL;
+  struct ngh3_real_udp_sess *s = NULL;
+  char port_str[16];
+  ngtcp2_cid dcid;
+  ngtcp2_cid scid;
+  ngtcp2_path path;
+  ngtcp2_callbacks qcbs;
+  ngtcp2_tstamp dl_ns = 0U;
+  int qrc;
+#endif
 
 #if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
     defined(C_ABSTRACT_HTTP_HAVE_REAL_NGHTTP3)
-  {
-    struct addrinfo hints;
-    struct addrinfo *ai = NULL;
-    struct ngh3_real_udp_sess *s;
-    char port_str[16];
-    ngtcp2_cid dcid;
-    ngtcp2_cid scid;
-    ngtcp2_path path;
-    ngtcp2_callbacks qcbs;
-    int qrc;
-    c_abstract_http_error_t rc;
-
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_DGRAM;
 #if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
-    sprintf_s(port_str, sizeof(port_str), "%u", (unsigned int)conn_port);
+  sprintf_s(port_str, sizeof(port_str), "%u", (unsigned int)conn_port);
 #else
-    c89stringutils_snprintf(port_str, sizeof(port_str), "%u",
-                            (unsigned int)conn_port);
+  c89stringutils_snprintf(port_str, sizeof(port_str), "%u",
+                          (unsigned int)conn_port);
 #endif
-    if (getaddrinfo(conn_host, port_str, &hints, &ai) != 0 || !ai) {
-      return C_ABSTRACT_HTTP_ERR_HOSTUNREACH;
-    }
+  if (getaddrinfo(conn_host, port_str, &hints, &ai) != 0 || !ai) {
+    rc = C_ABSTRACT_HTTP_ERR_HOSTUNREACH;
+    goto cleanup;
+  }
 
-    s = (struct ngh3_real_udp_sess *)calloc(1, sizeof(*s));
-    if (!s) {
-      freeaddrinfo(ai);
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
-    }
-    s->udp_fd = NGH3_INVALID_SOCK;
-    s->ctx = ctx;
+  s = (struct ngh3_real_udp_sess *)calloc(1, sizeof(*s));
+  if (!s) {
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
+  }
+  s->udp_fd = NGH3_INVALID_SOCK;
+  s->ctx = ctx;
+  ctx->active_real_sess = s;
 
-    s->udp_fd = socket(ai->ai_family, SOCK_DGRAM, 0);
-    if (s->udp_fd == NGH3_INVALID_SOCK) {
-      freeaddrinfo(ai);
-      free(s);
-      return C_ABSTRACT_HTTP_ERR_CONNREFUSED;
+  s->udp_fd = socket(ai->ai_family, SOCK_DGRAM, 0);
+  if (s->udp_fd == NGH3_INVALID_SOCK) {
+    rc = C_ABSTRACT_HTTP_ERR_CONNREFUSED;
+    goto cleanup;
+  }
+  {
+    struct sockaddr_storage bind_sa;
+    socklen_t bind_len = 0;
+    memset(&bind_sa, 0, sizeof(bind_sa));
+    if (ai->ai_family == AF_INET) {
+      struct sockaddr_in *b4 = (struct sockaddr_in *)&bind_sa;
+      b4->sin_family = AF_INET;
+      bind_len = (socklen_t)sizeof(*b4);
+    } else {
+      bind_sa.ss_family = ai->ai_family;
+      bind_len = (socklen_t)ai->ai_addrlen;
     }
-    {
-      struct sockaddr_storage bind_sa;
-      socklen_t bind_len = 0;
-      memset(&bind_sa, 0, sizeof(bind_sa));
-      if (ai->ai_family == AF_INET) {
-        struct sockaddr_in *b4 = (struct sockaddr_in *)&bind_sa;
-        b4->sin_family = AF_INET;
-        bind_len = (socklen_t)sizeof(*b4);
-      } else {
-        bind_sa.ss_family = ai->ai_family;
-        bind_len = (socklen_t)ai->ai_addrlen;
-      }
-      if (bind(s->udp_fd, (const struct sockaddr *)&bind_sa, bind_len) != 0) {
-        freeaddrinfo(ai);
-        NGH3_CLOSE_SOCK(s->udp_fd);
-        free(s);
-        return C_ABSTRACT_HTTP_ERR_CONNREFUSED;
-      }
+    if (bind(s->udp_fd, (const struct sockaddr *)&bind_sa, bind_len) != 0) {
+      rc = C_ABSTRACT_HTTP_ERR_CONNREFUSED;
+      goto cleanup;
     }
-    rc = ngh3_real_set_nonblock(s->udp_fd);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      freeaddrinfo(ai);
-      NGH3_CLOSE_SOCK(s->udp_fd);
-      free(s);
-      return rc;
-    }
+  }
+  rc = ngh3_real_set_nonblock(s->udp_fd);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
 
-    memcpy(&s->remote_addr, ai->ai_addr, ai->ai_addrlen);
-    s->remote_len = (ngtcp2_socklen)ai->ai_addrlen;
-    s->local_len = (ngtcp2_socklen)sizeof(s->local_addr);
-    if (getsockname(s->udp_fd, (struct sockaddr *)&s->local_addr,
-                    (socklen_t *)&s->local_len) != 0) {
-      s->local_addr.ss_family = ai->ai_family;
-      s->local_len = (ngtcp2_socklen)ai->ai_addrlen;
-    }
-    freeaddrinfo(ai);
+  memcpy(&s->remote_addr, ai->ai_addr, ai->ai_addrlen);
+  s->remote_len = (ngtcp2_socklen)ai->ai_addrlen;
+  s->local_len = (ngtcp2_socklen)sizeof(s->local_addr);
+  if (getsockname(s->udp_fd, (struct sockaddr *)&s->local_addr,
+                  (socklen_t *)&s->local_len) != 0) {
+    s->local_addr.ss_family = ai->ai_family;
+    s->local_len = (ngtcp2_socklen)ai->ai_addrlen;
+  }
+  freeaddrinfo(ai);
+  ai = NULL;
 
-    memset(&dcid, 0, sizeof(dcid));
-    memset(&scid, 0, sizeof(scid));
-    dcid.datalen = 16;
-    scid.datalen = 16;
-    rc = c_abstract_http_random_bytes(dcid.data, dcid.datalen);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      NGH3_CLOSE_SOCK(s->udp_fd);
-      free(s);
-      return rc;
-    }
-    rc = c_abstract_http_random_bytes(scid.data, scid.datalen);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      NGH3_CLOSE_SOCK(s->udp_fd);
-      free(s);
-      return rc;
-    }
-    memset(&path, 0, sizeof(path));
-    path.local.addr = (ngtcp2_sockaddr *)&s->local_addr;
-    path.local.addrlen = s->local_len;
-    path.remote.addr = (ngtcp2_sockaddr *)&s->remote_addr;
-    path.remote.addrlen = s->remote_len;
-    memset(&qcbs, 0, sizeof(qcbs));
-    qcbs.rand = ngh3_real_rand_cb;
+  memset(&dcid, 0, sizeof(dcid));
+  memset(&scid, 0, sizeof(scid));
+  dcid.datalen = 16;
+  scid.datalen = 16;
+  rc = c_abstract_http_random_bytes(dcid.data, dcid.datalen);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+  rc = c_abstract_http_random_bytes(scid.data, scid.datalen);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+  memset(&path, 0, sizeof(path));
+  path.local.addr = (ngtcp2_sockaddr *)&s->local_addr;
+  path.local.addrlen = s->local_len;
+  path.remote.addr = (ngtcp2_sockaddr *)&s->remote_addr;
+  path.remote.addrlen = s->remote_len;
+  memset(&qcbs, 0, sizeof(qcbs));
+  qcbs.rand = ngh3_real_rand_cb;
 #if defined(NGTCP2_VERSION_NUM) && NGTCP2_VERSION_NUM >= 0x011600
-    qcbs.get_new_connection_id2 = ngh3_real_get_new_cid2_cb;
+  qcbs.get_new_connection_id2 = ngh3_real_get_new_cid2_cb;
 #else
-    qcbs.get_new_connection_id = ngh3_real_get_new_cid_cb;
+  qcbs.get_new_connection_id = ngh3_real_get_new_cid_cb;
 #endif
-    qcbs.recv_stream_data = ngh3_real_recv_stream_data_cb;
-    qcbs.acked_stream_data_offset = ngh3_real_acked_stream_data_cb;
-    qcbs.stream_close = ngh3_real_stream_close_cb;
-    qcbs.extend_max_stream_data = ngh3_real_extend_max_stream_data_cb;
+  qcbs.recv_stream_data = ngh3_real_recv_stream_data_cb;
+  qcbs.acked_stream_data_offset = ngh3_real_acked_stream_data_cb;
+  qcbs.stream_close = ngh3_real_stream_close_cb;
+  qcbs.extend_max_stream_data = ngh3_real_extend_max_stream_data_cb;
 #if defined(CAH_NGTCP2_HAVE_OSSL) || defined(CAH_NGTCP2_HAVE_QUICTLS) ||       \
     defined(CAH_NGTCP2_HAVE_GNUTLS) || defined(CAH_NGTCP2_HAVE_PICOTLS)
-    rc = ngh3_real_wire_crypto_cbs(&qcbs);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      NGH3_CLOSE_SOCK(s->udp_fd);
-      free(s);
-      return rc;
-    }
+  rc = ngh3_real_wire_crypto_cbs(&qcbs);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
 #endif
-    rc = ngh3_real_now_ns(&ctx->q_settings.initial_ts);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      NGH3_CLOSE_SOCK(s->udp_fd);
-      free(s);
-      return rc;
-    }
-    ctx->q_params.original_dcid = dcid;
-    ctx->q_params.original_dcid_present = 1;
-    ctx->q_params.initial_max_streams_uni = 3;
-    ctx->q_params.initial_max_streams_bidi = 32;
-    ctx->q_params.initial_max_data = 1048576U;
-    ctx->q_params.initial_max_stream_data_bidi_local = 262144U;
-    ctx->q_params.initial_max_stream_data_bidi_remote = 262144U;
-    ctx->q_params.initial_max_stream_data_uni = 262144U;
-    qrc = ngtcp2_conn_client_new(&qconn, &dcid, &scid, &path,
-                                 NGTCP2_PROTO_VER_V1, &qcbs, &ctx->q_settings,
-                                 &ctx->q_params, NULL, s);
-    if (qrc != 0) {
-      NGH3_CLOSE_SOCK(s->udp_fd);
-      free(s);
-      return C_ABSTRACT_HTTP_ERR_CONNREFUSED;
-    }
-    s->qconn = qconn;
-    ctx->active_real_sess = s;
+  rc = ngh3_real_now_ns(&ctx->q_settings.initial_ts);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+  ctx->q_params.original_dcid = dcid;
+  ctx->q_params.original_dcid_present = 1;
+  ctx->q_params.initial_max_streams_uni = 3;
+  ctx->q_params.initial_max_streams_bidi = 32;
+  ctx->q_params.initial_max_data = 1048576U;
+  ctx->q_params.initial_max_stream_data_bidi_local = 262144U;
+  ctx->q_params.initial_max_stream_data_bidi_remote = 262144U;
+  ctx->q_params.initial_max_stream_data_uni = 262144U;
+  qrc =
+      ngtcp2_conn_client_new(&qconn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1,
+                             &qcbs, &ctx->q_settings, &ctx->q_params, NULL, s);
+  if (qrc != 0) {
+    rc = C_ABSTRACT_HTTP_ERR_CONNREFUSED;
+    goto cleanup;
+  }
+  s->qconn = qconn;
 
-    rc = ngh3_real_bind_tls13(s, &ctx->config, conn_host);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return ngh3_real_free_sess_with_err(ctx, qconn, NULL, rc);
-    }
+  rc = ngh3_real_bind_tls13(s, &ctx->config, conn_host);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
 
-    /* Drive non-blocking UDP TLS 1.3 handshake until peer uni stream credits
-     * arrive */
-    {
-      ngtcp2_tstamp dl_ns = 0U;
-      rc = ngh3_real_deadline_ns(ctx, &dl_ns);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return ngh3_real_free_sess_with_err(ctx, qconn, NULL, rc);
-      }
-      while (!ngtcp2_conn_get_handshake_completed(qconn) ||
-             ngtcp2_conn_get_streams_uni_left(qconn) < 3U) {
-        rc = ngh3_real_step_udp(s, 0, dl_ns);
-        if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-          return ngh3_real_free_sess_with_err(ctx, qconn, NULL, rc);
-        }
-      }
-      rc = ngh3_real_verify_spki_pin(s, &ctx->config);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return ngh3_real_free_sess_with_err(ctx, qconn, NULL, rc);
-      }
+  /* Drive non-blocking UDP TLS 1.3 handshake until peer uni stream credits
+   * arrive */
+  rc = ngh3_real_deadline_ns(ctx, &dl_ns);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+  while (!ngtcp2_conn_get_handshake_completed(qconn) ||
+         ngtcp2_conn_get_streams_uni_left(qconn) < 3U) {
+    rc = ngh3_real_step_udp(s, 0, dl_ns);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup;
     }
+  }
+  rc = ngh3_real_verify_spki_pin(s, &ctx->config);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
   }
 #else
   if (ngtcp2_conn_client_new(&qconn, conn_host, conn_port, &ctx->q_settings,
                              &ctx->q_params) != 0) {
-    return C_ABSTRACT_HTTP_ERR_CONNREFUSED;
+    rc = C_ABSTRACT_HTTP_ERR_CONNREFUSED;
+    goto cleanup;
   }
 #endif
 
@@ -2205,14 +2201,8 @@ ngh3_open_h3_session(struct HttpTransportContext *ctx, const char *conn_host,
 
   if (nghttp3_conn_client_new(&h3conn, &cbs, &ctx->h3_settings, NULL, ctx) !=
       0) {
-#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
-    defined(C_ABSTRACT_HTTP_HAVE_REAL_NGHTTP3)
-    return ngh3_real_free_sess_with_err(ctx, qconn, NULL,
-                                        C_ABSTRACT_HTTP_ERR_NOMEM);
-#else
-    ngtcp2_conn_del(qconn);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
-#endif
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
 #if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
@@ -2227,20 +2217,30 @@ ngh3_open_h3_session(struct HttpTransportContext *ctx, const char *conn_host,
       ngtcp2_conn_open_uni_stream(qconn, &qdec_id, NULL) != 0 ||
       nghttp3_conn_bind_control_stream(h3conn, ctrl_id) != 0 ||
       nghttp3_conn_bind_qpack_streams(h3conn, qenc_id, qdec_id) != 0) {
-#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
-    defined(C_ABSTRACT_HTTP_HAVE_REAL_NGHTTP3)
-    return ngh3_real_free_sess_with_err(ctx, qconn, h3conn,
-                                        C_ABSTRACT_HTTP_ERR_IO);
-#else
-    nghttp3_conn_del(h3conn);
-    ngtcp2_conn_del(qconn);
-    return C_ABSTRACT_HTTP_ERR_IO;
-#endif
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
 
   *out_qconn = qconn;
   *out_h3conn = h3conn;
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
+    defined(C_ABSTRACT_HTTP_HAVE_REAL_NGHTTP3)
+  if (ai) {
+    freeaddrinfo(ai);
+  }
+  return ngh3_real_free_sess_with_err(ctx, qconn, h3conn, rc);
+#else
+  if (h3conn) {
+    nghttp3_conn_del(h3conn);
+  }
+  if (qconn) {
+    ngtcp2_conn_del(qconn);
+  }
+  return rc;
+#endif
 }
 
 /**
@@ -2271,17 +2271,18 @@ ngh3_submit_stream(const struct HttpTransportContext *ctx, ngtcp2_conn *qconn,
   int64_t stream_id = 0;
   nghttp3_data_reader dr;
   int sub_rc;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   rc = ngh3_method_str(st->req->method, &method_s);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
 
   nv_cap = st->req->headers.count + 9;
   nva = (nghttp3_nv *)calloc(nv_cap, sizeof(*nva));
   if (!nva) {
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
   NGH3_SET_NV(&nva[nv_len++], ":method", method_s);
@@ -2311,8 +2312,7 @@ ngh3_submit_stream(const struct HttpTransportContext *ctx, ngtcp2_conn *qconn,
       rc = ngh3_build_proxy_auth(ctx->config.proxy_username,
                                  ctx->config.proxy_password, &auth_hdr);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(nva);
-        return rc;
+        goto cleanup;
       }
       NGH3_SET_NV(&nva[nv_len++], "proxy-authorization", auth_hdr);
     }
@@ -2321,18 +2321,14 @@ ngh3_submit_stream(const struct HttpTransportContext *ctx, ngtcp2_conn *qconn,
   if (ctx->config.cookie_jar && ctx->config.cookie_jar->count > 0) {
     rc = ngh3_build_cookie_hdr(ctx->config.cookie_jar, &cookie_hdr);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(auth_hdr);
-      free(nva);
-      return rc;
+      goto cleanup;
     }
     NGH3_SET_NV(&nva[nv_len++], "cookie", cookie_hdr);
   }
 
   if (ngtcp2_conn_open_bidi_stream(qconn, &stream_id, st) != 0) {
-    free(cookie_hdr);
-    free(auth_hdr);
-    free(nva);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
 
   has_body = (st->req->read_chunk != NULL) ||
@@ -2342,17 +2338,18 @@ ngh3_submit_stream(const struct HttpTransportContext *ctx, ngtcp2_conn *qconn,
 
   sub_rc = nghttp3_conn_submit_request(h3conn, stream_id, nva, nv_len,
                                        has_body ? &dr : NULL, st);
+  if (sub_rc != 0) {
+    rc =
+        (st->err != C_ABSTRACT_HTTP_SUCCESS) ? st->err : C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
+  rc = C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
   free(cookie_hdr);
   free(auth_hdr);
   free(nva);
-
-  if (sub_rc != 0) {
-    if (st->err != C_ABSTRACT_HTTP_SUCCESS) {
-      return st->err;
-    }
-    return C_ABSTRACT_HTTP_ERR_IO;
-  }
-  return C_ABSTRACT_HTTP_SUCCESS;
+  return rc;
 }
 
 /**
@@ -2375,54 +2372,42 @@ ngh3_send_quic_once(struct HttpTransportContext *ctx,
   nghttp3_conn *h3conn = NULL;
   struct ngh3_stream_state st;
   int drv_rc = 0;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   rc = ngh3_parse_url(req->url, &scheme, &host, &port, &path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
   rc = c_abstract_http_h3_verify_peer_tls(&ctx->config, scheme, host);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(scheme);
-    free(host);
-    free(path);
-    return rc;
+    goto cleanup;
   }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   if (g_mock_nghttp3_response_alloc_fail) {
-    free(scheme);
-    free(host);
-    free(path);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 #endif
   *res = (struct HttpResponse *)calloc(1, sizeof(**res));
   if (!*res) {
-    free(scheme);
-    free(host);
-    free(path);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   if (g_mock_nghttp3_response_init_fail) {
     free(*res);
     *res = NULL;
-    free(scheme);
-    free(host);
-    free(path);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 #endif
   rc = http_response_init(*res);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     free(*res);
     *res = NULL;
-    free(scheme);
-    free(host);
-    free(path);
-    return rc;
+    goto cleanup;
   }
 
   conn_host = ctx->proxy_host ? ctx->proxy_host : host;
@@ -2430,10 +2415,7 @@ ngh3_send_quic_once(struct HttpTransportContext *ctx,
 
   rc = ngh3_open_h3_session(ctx, conn_host, conn_port, &qconn, &h3conn);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(scheme);
-    free(host);
-    free(path);
-    return ngh3_cleanup_failed_res(res, rc);
+    goto cleanup;
   }
 
   memset(&st, 0, sizeof(st));
@@ -2443,65 +2425,60 @@ ngh3_send_quic_once(struct HttpTransportContext *ctx,
 
   rc = ngh3_submit_stream(ctx, qconn, h3conn, &st, scheme, host, path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(scheme);
-    free(host);
-    free(path);
-#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
-    defined(C_ABSTRACT_HTTP_HAVE_REAL_NGHTTP3)
-    {
-      c_abstract_http_error_t frc = ngh3_real_free_sess(ctx, qconn, h3conn);
-      if (frc != C_ABSTRACT_HTTP_SUCCESS) {
-        return ngh3_cleanup_failed_res(res, frc);
-      }
-    }
-#else
-    nghttp3_conn_del(h3conn);
-    ngtcp2_conn_del(qconn);
-#endif
-    return ngh3_cleanup_failed_res(res, rc);
+    goto cleanup;
   }
-  free(scheme);
-  free(host);
-  free(path);
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM) &&                                       \
     !defined(C_ABSTRACT_HTTP_HAVE_REAL_NGHTTP3)
   drv_rc = mock_nghttp3_drive_loopback(h3conn, qconn);
-  nghttp3_conn_del(h3conn);
-  ngtcp2_conn_del(qconn);
 #else
   {
     struct ngh3_real_udp_sess *s =
         (struct ngh3_real_udp_sess *)ctx->active_real_sess;
     ngtcp2_tstamp dl_ns = 0U;
-    c_abstract_http_error_t frc;
-    frc = ngh3_real_deadline_ns(ctx, &dl_ns);
-    if (frc != C_ABSTRACT_HTTP_SUCCESS) {
-      c_abstract_http_error_t f_rc =
-          ngh3_real_free_sess_with_err(ctx, qconn, h3conn, frc);
-      return ngh3_cleanup_failed_res(res, f_rc);
+    rc = ngh3_real_deadline_ns(ctx, &dl_ns);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup;
     }
     while (!st.done && st.err == C_ABSTRACT_HTTP_SUCCESS) {
       c_abstract_http_error_t step_rc = ngh3_real_step_udp(s, 1, dl_ns);
       if (step_rc != C_ABSTRACT_HTTP_SUCCESS) {
-        c_abstract_http_error_t f_rc =
-            ngh3_real_free_sess_with_err(ctx, qconn, h3conn, step_rc);
-        return ngh3_cleanup_failed_res(
-            res, st.err != C_ABSTRACT_HTTP_SUCCESS ? st.err : f_rc);
+        rc = (st.err != C_ABSTRACT_HTTP_SUCCESS) ? st.err : step_rc;
+        goto cleanup;
       }
-    }
-    frc = ngh3_real_free_sess(ctx, qconn, h3conn);
-    if (frc != C_ABSTRACT_HTTP_SUCCESS) {
-      return ngh3_cleanup_failed_res(res, frc);
     }
   }
 #endif
 
   if (st.err != C_ABSTRACT_HTTP_SUCCESS) {
-    return ngh3_cleanup_failed_res(res, st.err);
+    rc = st.err;
+    goto cleanup;
   }
   if (drv_rc != 0) {
-    return ngh3_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_IO);
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
+  rc = C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  free(scheme);
+  free(host);
+  free(path);
+#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
+    defined(C_ABSTRACT_HTTP_HAVE_REAL_NGHTTP3)
+  if (h3conn || qconn || ctx->active_real_sess) {
+    rc = ngh3_real_free_sess_with_err(ctx, qconn, h3conn, rc);
+  }
+#else
+  if (h3conn) {
+    nghttp3_conn_del(h3conn);
+  }
+  if (qconn) {
+    ngtcp2_conn_del(qconn);
+  }
+#endif
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return ngh3_cleanup_failed_res(res, rc);
   }
   return C_ABSTRACT_HTTP_SUCCESS;
 }
@@ -2560,7 +2537,11 @@ http_nghttp3_send(struct HttpTransportContext *ctx,
   c_abstract_http_error_t rc;
 
   cah_cppcheck_mut_ptr((void *)ctx);
-  if (!ctx || !req || !res || !ctx->is_configured) {
+  if (!ctx || !req || !res) {
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  *res = NULL;
+  if (!ctx->is_configured) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
 
@@ -2624,6 +2605,8 @@ struct ngh3_multi_batch {
   struct ngh3_multi_slot *slots;
   /** @brief Non-zero when caller provided external loop */
   int caller_loop;
+  /** @brief Non-zero once `ngh3_multi_pump_cb` has begun executing */
+  int pump_fired;
   /** @brief First observed error */
   c_abstract_http_error_t first_err;
 };
@@ -2697,10 +2680,10 @@ ngh3_abort_mux_slot(struct ModalityEventLoop *loop, struct ngh3_multi_batch *b,
 
 #if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
     defined(C_ABSTRACT_HTTP_HAVE_REAL_NGHTTP3)
-  if (h3conn || qconn) {
+  if (h3conn || qconn || b->ctx->active_real_sess) {
     c_abstract_http_error_t frc = ngh3_real_free_sess(b->ctx, qconn, h3conn);
     if (frc != C_ABSTRACT_HTTP_SUCCESS) {
-      return ngh3_stop_batch_on_err(loop, b, frc);
+      out_rc = frc;
     }
   }
 #else
@@ -2718,13 +2701,18 @@ ngh3_abort_mux_slot(struct ModalityEventLoop *loop, struct ngh3_multi_batch *b,
     free(sk->path);
     sk->scheme = sk->host = sk->path = NULL;
     if (sk->res) {
-      c_abstract_http_error_t frc = http_response_free(sk->res);
-      free(sk->res);
+      struct HttpResponse *tmp_r = sk->res;
+      c_abstract_http_error_t saved_rc = out_rc;
       sk->res = NULL;
-      if (frc != C_ABSTRACT_HTTP_SUCCESS) {
-        out_rc = frc;
+      out_rc = http_response_free(tmp_r);
+      if (out_rc != C_ABSTRACT_HTTP_SUCCESS) {
+        free(tmp_r);
+        goto ngh3_abort_next_slot;
       }
+      out_rc = saved_rc;
+      free(tmp_r);
     }
+  ngh3_abort_next_slot:;
   }
   b->futures[fail_idx]->response = NULL;
   b->futures[fail_idx]->error_code = out_rc;
@@ -2947,6 +2935,8 @@ ngh3_multi_pump_cb(struct ModalityEventLoop *loop, int timer_id,
   c_abstract_http_error_t rc;
   (void)timer_id;
 
+  b->pump_fired = 1;
+
   while (i < b->multi->count) {
     const struct HttpRequest *req_i = b->multi->requests[i];
     struct ngh3_multi_slot *s_i = &b->slots[i];
@@ -3126,9 +3116,31 @@ NO_DISCARD static c_abstract_http_error_t ngh3_multi_finish_loop(
 }
 
 /**
+ * @brief Initialize an internal `ModalityEventLoop` and schedule
+ * `ngh3_multi_pump_cb` when an external caller loop lacks timer or `run`
+ * support.
+ * @param batch Active multi-request batch coordinator.
+ * @param out_owned_loop Output pointer receiving the newly created loop.
+ * @param out_timer_id Output pointer receiving the scheduled timer ID.
+ * @return C_ABSTRACT_HTTP_SUCCESS or error enum.
+ */
+NO_DISCARD static c_abstract_http_error_t
+ngh3_fallback_owned_loop(struct ngh3_multi_batch *batch,
+                         struct ModalityEventLoop **out_owned_loop,
+                         int *out_timer_id) {
+  c_abstract_http_error_t rc = http_loop_init(out_owned_loop);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return rc;
+  }
+  batch->caller_loop = 0;
+  return http_loop_add_timer(*out_owned_loop, 0, ngh3_multi_pump_cb, batch,
+                             out_timer_id);
+}
+
+/**
  * @brief Schedule and run `ngh3_multi_pump_cb` on `active_loop` (falling back
- * to an internal `owned_loop` when caller supplied a wakeup-only external
- * loop).
+ * to an internal `owned_loop` when caller supplied an external loop without
+ * timer or `run` support).
  * @param loop Caller loop or NULL.
  * @param batch Initialized batch coordinator.
  * @param slots Allocated slot array (freed before returning).
@@ -3156,26 +3168,48 @@ ngh3_run_multi_loop(struct ModalityEventLoop *loop,
   rc =
       http_loop_add_timer(active_loop, 0, ngh3_multi_pump_cb, batch, &timer_id);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    if (rc == C_ABSTRACT_HTTP_ERR_NOTSUP && loop != NULL) {
-      c_abstract_http_error_t t_rc;
-      c_abstract_http_error_t init_rc = http_loop_init(&owned_loop);
-      if (init_rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(slots);
-        return init_rc;
-      }
-      batch->caller_loop = 0;
-      t_rc = http_loop_add_timer(owned_loop, 0, ngh3_multi_pump_cb, batch,
-                                 &timer_id);
-      if (t_rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return ngh3_multi_finish_loop(owned_loop, NULL, slots, t_rc);
-      }
-      active_loop = owned_loop;
-    } else {
+    if (C_ABSTRACT_HTTP_ERR_NOTSUP != rc || loop == NULL) {
       return ngh3_multi_finish_loop(owned_loop, loop, slots, rc);
     }
+    goto ngh3_init_fallback_loop;
   }
+  goto ngh3_run_active_loop;
 
-  run_rc = http_loop_run(active_loop);
+ngh3_init_fallback_loop:;
+  rc = ngh3_fallback_owned_loop(batch, &owned_loop, &timer_id);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return ngh3_multi_finish_loop(owned_loop, NULL, slots, rc);
+  }
+  active_loop = owned_loop;
+
+ngh3_run_active_loop:;
+  for (;;) {
+    run_rc = http_loop_run(active_loop);
+    if (run_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      if (batch->pump_fired) {
+        goto ngh3_after_run_loop;
+      }
+      {
+        c_abstract_http_error_t cancel_rc =
+            http_loop_cancel_timer(active_loop, timer_id);
+        if (cancel_rc != C_ABSTRACT_HTTP_SUCCESS) {
+          return ngh3_multi_finish_loop(
+              owned_loop, batch->caller_loop ? loop : NULL, slots, cancel_rc);
+        }
+      }
+      if (C_ABSTRACT_HTTP_ERR_NOTSUP == run_rc && loop != NULL && !owned_loop) {
+        rc = ngh3_fallback_owned_loop(batch, &owned_loop, &timer_id);
+        if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+          return ngh3_multi_finish_loop(owned_loop, NULL, slots, rc);
+        }
+        active_loop = owned_loop;
+        continue;
+      }
+      goto ngh3_after_run_loop;
+    }
+    break;
+  }
+ngh3_after_run_loop:;
   if (run_rc != C_ABSTRACT_HTTP_SUCCESS) {
     return ngh3_multi_finish_loop(
         owned_loop, batch->caller_loop ? loop : NULL, slots,
@@ -3191,6 +3225,7 @@ NO_DISCARD c_abstract_http_error_t http_nghttp3_send_multi(
     const struct HttpMultiRequest *multi, struct HttpFuture **futures) {
   struct ngh3_multi_slot *slots = NULL;
   struct ngh3_multi_batch batch;
+  size_t i;
   c_abstract_http_error_t rc;
   cah_cppcheck_mut_ptr((void *)ctx);
 
@@ -3199,6 +3234,14 @@ NO_DISCARD c_abstract_http_error_t http_nghttp3_send_multi(
   }
 
   if (multi->count > 0) {
+    if (!multi->requests) {
+      return C_ABSTRACT_HTTP_ERR_INVAL;
+    }
+    for (i = 0; i < multi->count; ++i) {
+      if (!futures[i]) {
+        return C_ABSTRACT_HTTP_ERR_INVAL;
+      }
+    }
     slots = (struct ngh3_multi_slot *)calloc(multi->count, sizeof(*slots));
     if (!slots) {
       return C_ABSTRACT_HTTP_ERR_NOMEM;

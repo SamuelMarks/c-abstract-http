@@ -46,8 +46,16 @@ TEST test_thread_pool_init_lock_fail(void) {
   rc = abstract_http_thread_pool_init(&pool, 2);
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
 
+  g_mock_pthread_fail = 2;
+  g_mock_alloc_count = 1;
+  g_mock_mutex_fail = 1;
+  g_mock_cond_fail = 3;
+  rc = abstract_http_thread_pool_init(&pool, 2);
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
+
   g_mock_pthread_fail = 0;
   g_mock_mutex_fail = 0;
+  g_mock_cond_fail = 0;
   PASS();
 }
 
@@ -64,8 +72,16 @@ TEST test_thread_pool_init_unlock_fail(void) {
   rc = abstract_http_thread_pool_init(&pool, 2);
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
 
+  g_mock_pthread_fail = 2;
+  g_mock_alloc_count = 1;
+  g_mock_mutex_fail = 2;
+  g_mock_cond_fail = 3;
+  rc = abstract_http_thread_pool_init(&pool, 2);
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
+
   g_mock_pthread_fail = 0;
   g_mock_mutex_fail = 0;
+  g_mock_cond_fail = 0;
   PASS();
 }
 #endif
@@ -565,9 +581,11 @@ TEST test_thread_pool_pthread_failures(void) {
   g_mock_pthread_fail = 1;
   rc = abstract_http_mutex_init(&lock);
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
+  ASSERT_EQ(NULL, lock);
 
   rc = abstract_http_cond_init(&cond);
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
+  ASSERT_EQ(NULL, cond);
 
   g_mock_pthread_fail = 0;
 #endif
@@ -587,11 +605,13 @@ TEST test_thread_pool_fallback_paths(void) {
   g_mock_alloc_count = 0;
   rc = abstract_http_mutex_init(&lock);
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, rc);
+  ASSERT_EQ(NULL, lock);
 
   g_mock_alloc_fail = 1;
   g_mock_alloc_count = 0;
   rc = abstract_http_cond_init(&cond);
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, rc);
+  ASSERT_EQ(NULL, cond);
 
   g_mock_alloc_fail = 1;
   g_mock_alloc_fail = 1;
@@ -698,6 +718,88 @@ TEST test_thread_pool_fallback_paths(void) {
 }
 #endif
 
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+/** @brief Context for tracking task rollback in dummy thread pool tests. */
+struct RollbackTaskArg {
+  /** @brief Accumulator pointer updated when callback runs. */
+  int *acc;
+  /** @brief Delta added to accumulator. */
+  int delta;
+};
+
+/**
+ * @brief Callback adding delta to accumulator for push rollback verification.
+ * @param arg Pointer to struct RollbackTaskArg.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
+NO_DISCARD static c_abstract_http_error_t rollback_track_cb(void *arg) {
+  struct RollbackTaskArg *r = (struct RollbackTaskArg *)arg;
+  if (r && r->acc) {
+    *(r->acc) += r->delta;
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
+TEST test_thread_pool_push_rollback_and_inject(void) {
+  struct AbstractHttpThreadPool *pool = NULL;
+  int acc = 0;
+  struct RollbackTaskArg a1;
+  struct RollbackTaskArg a2;
+  struct RollbackTaskArg a3;
+
+  a1.acc = &acc;
+  a1.delta = 10;
+  a2.acc = &acc;
+  a2.delta = 100;
+  a3.acc = &acc;
+  a3.delta = 1000;
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_thread_pool_test_create_dummy(&pool));
+
+  /* 1. Empty queue (prev_tail == NULL) signal failure unlinks head & tail */
+  g_mock_cond_fail = 2;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+            abstract_http_thread_pool_push(pool, rollback_track_cb, &a1));
+  g_mock_cond_fail = 0;
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_thread_pool_test_set_stop(pool));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_thread_pool_test_worker(pool));
+  ASSERT_EQ(0, acc);
+
+  /* 2. Non-empty queue (prev_tail != NULL) signal failure restores tail */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_thread_pool_test_clear_stop(pool));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_thread_pool_push(pool, rollback_track_cb, &a1));
+
+  g_mock_cond_fail = 2;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+            abstract_http_thread_pool_push(pool, rollback_track_cb, &a2));
+  g_mock_cond_fail = 0;
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_thread_pool_push(pool, rollback_track_cb, &a3));
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_thread_pool_test_set_stop(pool));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_thread_pool_test_worker(pool));
+  ASSERT_EQ(1010, acc);
+
+  /* 3. Inject twice on empty queue to exercise both !pool->tail branches */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_thread_pool_test_inject_task(pool));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_thread_pool_test_inject_task(pool));
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_thread_pool_free(pool));
+  PASS();
+}
+#endif
+
 SUITE(thread_pool_suite) {
   RUN_TEST(test_thread_pool_external);
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
@@ -708,6 +810,7 @@ SUITE(thread_pool_suite) {
   RUN_TEST(test_thread_pool_task_cb_branches);
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   RUN_TEST(test_thread_pool_edge_cases);
+  RUN_TEST(test_thread_pool_push_rollback_and_inject);
 #endif
 #if defined(C_ABSTRACT_HTTP_TEST_OOM) && !defined(__EMSCRIPTEN__)
   RUN_TEST(test_thread_pool_pthread_create_failures);

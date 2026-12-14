@@ -226,7 +226,9 @@ TEST test_libuv_send_invalid_arguments(void) {
   /* Multipart missing flattened body */
   req.parts.count = 1;
   req.body = NULL;
+  res = (struct HttpResponse *)1;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_libuv_send(ctx, &req, &res));
+  ASSERT_EQ(NULL, res);
   req.body = "x";
   req.body_len = 0;
   req.url = NULL;
@@ -811,6 +813,12 @@ TEST test_libuv_send_large_payloads(void) {
 
   g_mock_libuv_read_fail = 2;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_libuv_send(ctx, &req, &res));
+  g_mock_libuv_read_fail = 3;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_libuv_send(ctx, &req, &res));
+  ASSERT_NEQ(NULL, res);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
+  free(res);
+  res = NULL;
   g_mock_libuv_read_fail = 0;
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
 
@@ -1344,14 +1352,32 @@ TEST test_libuv_tls_spki_chunked_redirects_and_multi(void) {
         }
       }
 
-      /* send_multi: NULL future, sync done error, defer-once, slot error +
-       * response_free_fail, loop ops 1..5 */
+      /* send_multi: invalid requests array, NULL req, NULL future, sync done
+       * error, defer-once, slot error + response_free_fail, loop ops 1..5 */
       {
+        struct HttpMultiRequest bad_multi;
+        struct HttpRequest *null_reqs[2];
         struct HttpFuture *bad_futs[2];
-        bad_futs[0] = NULL;
-        bad_futs[1] = &f2;
+
+        memset(&bad_multi, 0, sizeof(bad_multi));
+        bad_multi.count = 1;
+        bad_multi.requests = NULL;
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+                  http_libuv_send_multi(ctx, NULL, &bad_multi, futs));
+
         r1.url = (char *)"http://127.0.0.1:80/m1";
         r2.url = (char *)"http://127.0.0.1:80/m2";
+        null_reqs[0] = &r1;
+        null_reqs[1] = NULL;
+        bad_multi.count = 2;
+        bad_multi.requests = null_reqs;
+        memset(&f1, 0, sizeof(f1));
+        memset(&f2, 0, sizeof(f2));
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+                  http_libuv_send_multi(ctx, NULL, &bad_multi, futs));
+
+        bad_futs[0] = NULL;
+        bad_futs[1] = &f2;
         ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
                   http_libuv_send_multi(ctx, NULL, &multi, bad_futs));
       }
@@ -1501,6 +1527,10 @@ TEST test_libuv_tls_spki_chunked_redirects_and_multi(void) {
         g_mock_response_free_fail = 0;
         ASSERT((int)hrc0 >= -2000 && (int)hrc0 <= 2000);
       }
+      g_mock_headers_free_fail = 1;
+      hrc0 = c_abstract_http_test_libuv_helpers();
+      g_mock_headers_free_fail = 0;
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, hrc0);
 
       for (k = 0; k < 25; ++k) {
         c_abstract_http_error_t hrc;
@@ -2055,6 +2085,45 @@ TEST test_libuv_socks5_and_keep_alive(void) {
   g_mock_libuv_context_init_fail = 4; /* uv_timer_init fail */
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, http_libuv_send(ctx, &req, &res));
   g_mock_libuv_context_init_fail = 0;
+
+  /* Park socket, then test early arm failure on reused (!has_socket) */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_libuv_send(ctx, &req, &res));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
+  free(res);
+  res = NULL;
+  req.method = (enum HttpMethod)999;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_libuv_send(ctx, &req, &res));
+  req.method = HTTP_GET;
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_libuv_send(ctx, &req, &res));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
+  free(res);
+  res = NULL;
+  req.method = (enum HttpMethod)999;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_libuv_pool_close_fail(1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_libuv_send(ctx, &req, &res));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_libuv_pool_close_fail(0));
+  req.method = HTTP_GET;
+
+  /* Also test context_free clearing pool even when http_config_free fails */
+  {
+    struct HttpTransportContext *cf_ctx = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_libuv_context_init(&cf_ctx));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_libuv_config_apply(cf_ctx, &cfg));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_libuv_send(cf_ctx, &req, &res));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
+    free(res);
+    res = NULL;
+    g_mock_config_free_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_test_set_libuv_pool_close_fail(1));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_libuv_context_free(cf_ctx));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_test_set_libuv_pool_close_fail(0));
+    g_mock_config_free_fail = 0;
+  }
 
   /* Park socket, then test write_fail=2 on reused + pool_close_fail on retry */
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_libuv_send(ctx, &req, &res));

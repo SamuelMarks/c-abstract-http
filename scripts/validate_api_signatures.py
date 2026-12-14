@@ -51,9 +51,7 @@ def main():
         r"([^;{}]{0,80})\bC_ABSTRACT_HTTP_API\s+([a-zA-Z_][a-zA-Z0-9_\s\*]*?)\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\("
     )
 
-    http_types_path = os.path.join(
-        "include", "c_abstract_http", "http_types.h"
-    )
+    http_types_path = os.path.join("include", "c_abstract_http", "http_types.h")
     if os.path.exists(http_types_path):
         with open(http_types_path, "r") as f:
             http_types_content = f.read()
@@ -73,29 +71,23 @@ def main():
                     if regex.search(line):
                         print(f"{filepath}:{line_idx + 1}: {line.strip()}")
                         has_error = True
-                    if (
-                        raw_enum_regex.search(line)
-                        and "typedef enum" not in line
-                    ):
+                    if raw_enum_regex.search(line) and "typedef enum" not in line:
                         print(f"{filepath}:{line_idx + 1}: {line.strip()}")
                         has_error = True
-                clean = comment_regex.sub(
-                    lambda m: "\n" * m.group(0).count("\n"), raw
-                )
+                clean = comment_regex.sub(lambda m: "\n" * m.group(0).count("\n"), raw)
                 for m in usage_regex.finditer(clean):
                     if "NO_DISCARD" not in m.group(1):
                         line_no = clean[: m.start()].count("\n") + 1
-                        snippet = " ".join(
-                            clean[m.start() : m.end() + 30].split()
-                        )
-                        print(
-                            f"{filepath}:{line_no}: missing NO_DISCARD on {snippet}"
-                        )
+                        snippet = " ".join(clean[m.start() : m.end() + 30].split())
+                        print(f"{filepath}:{line_no}: missing NO_DISCARD on {snippet}")
                         has_error = True
                 for m in api_fn_regex.finditer(clean):
                     ret_type = " ".join(m.group(2).split())
                     fn_name = m.group(3)
-                    if ret_type not in ("c_abstract_http_error_t", "void") and not fn_name.startswith("math_"):
+                    if ret_type not in (
+                        "c_abstract_http_error_t",
+                        "void",
+                    ) and not fn_name.startswith("math_"):
                         line_no = clean[: m.start()].count("\n") + 1
                         print(
                             f"{filepath}:{line_no}: API function '{fn_name}' returns '{ret_type}' instead of 'c_abstract_http_error_t' or 'void'"

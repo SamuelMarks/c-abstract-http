@@ -64,6 +64,9 @@ abstract_http_test_get_timer_id(struct HttpTransportContext *ctx,
 NO_DISCARD extern c_abstract_http_error_t
 abstract_http_test_set_loop(struct HttpTransportContext *ctx,
                             struct ModalityEventLoop *loop);
+NO_DISCARD extern c_abstract_http_error_t
+abstract_http_test_inject_orphan_multi(struct HttpTransportContext *ctx,
+                                       int with_dummy_private);
 #endif
 
 NO_DISCARD static c_abstract_http_error_t setup_request(struct HttpRequest *req,
@@ -1844,6 +1847,211 @@ TEST test_curl_send_multi_cleanup_partial(void) {
   PASS();
 }
 
+/** @brief Regression tests for curl setup/finish cleanup, active_tasks, and
+ * timer teardown */
+TEST test_curl_cleanup_and_multi_regressions(void) {
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+  MockServerPtr server = NULL;
+  struct HttpTransportContext *ctx = NULL;
+  struct HttpTransportContext *ctx2 = NULL;
+  struct ModalityEventLoop *loop = NULL;
+  struct HttpConfig config;
+  struct HttpCookieJar jar;
+  struct HttpRequest req1;
+  struct HttpRequest req2;
+  struct HttpResponse dummy_res;
+  struct HttpResponse *res = NULL;
+  struct HttpMultiRequest multi;
+  struct HttpMultiRequest bad_multi;
+  struct HttpFuture fut1;
+  struct HttpFuture fut2;
+  struct HttpFuture *futures[2];
+  const char *cval = NULL;
+  int sentinel1 = 101;
+  int sentinel2 = 202;
+  int port = 0;
+  int tid = 0;
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, mock_server_init(&server));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, mock_server_start(server));
+  port = math_mock_server_get_port(server);
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_curl_global_init());
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_curl_context_init(&ctx));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_init(&config));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_cookie_jar_init(&jar));
+  config.cookie_jar = &jar;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_curl_config_apply(ctx, &config));
+
+  /* 1. http_curl_send zeroes *res on entry even when setup fails */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req1));
+  req1.parts.count = 1;
+  memset(&dummy_res, 0, sizeof(dummy_res));
+  res = &dummy_res;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_curl_send(ctx, &req1, &res));
+  ASSERT(res == NULL);
+  req1.parts.count = 0;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req1));
+
+  /* 2. mock_curl_easy_getinfo slist copy OOM cleanup on 2nd cookie */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, setup_request(&req1, port));
+  g_mock_curl_cookies =
+      curl_slist_append(NULL, "example.com\tFALSE\t/\tFALSE\t0\tc_oom1\tv1");
+  g_mock_curl_cookies = curl_slist_append(
+      g_mock_curl_cookies, "example.com\tFALSE\t/\tFALSE\t0\tc_oom2\tv2");
+  g_mock_curl_setopt_fail = 1;
+  g_mock_curl_setopt_count = 3;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_curl_send(ctx, &req1, &res));
+  g_mock_curl_setopt_fail = 0;
+  ASSERT(res != NULL);
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_cookie_jar_get(&jar, "c_oom1", &cval));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
+  free(res);
+  res = NULL;
+  curl_slist_free_all(g_mock_curl_cookies);
+  g_mock_curl_cookies = NULL;
+
+  /* 3. multi_timer_cb resets ctx->timer_id only when timer_id matches */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_init(&loop));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_test_set_loop(ctx, loop));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_test_set_timer_id(ctx, 77));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_test_multi_timer_cb(loop, 88, ctx));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_test_get_timer_id(ctx, &tid));
+  ASSERT_EQ(77, tid);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_test_multi_timer_cb(loop, 77, ctx));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_test_get_timer_id(ctx, &tid));
+  ASSERT_EQ(0, tid);
+
+  /* 4. http_curl_send_multi validation, rollback, and timer cancel failure */
+  memset(&bad_multi, 0, sizeof(bad_multi));
+  bad_multi.count = 1;
+  bad_multi.requests = NULL;
+  futures[0] = &fut1;
+  futures[1] = &fut2;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_curl_send_multi(ctx, loop, &bad_multi, futures));
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, setup_request(&req2, port));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_init(&multi));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&multi, &req1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&multi, &req2));
+
+  /* Null future[1] rolls back slot 0 and cancels timer */
+  memset(&fut1, 0, sizeof(fut1));
+  memset(&fut2, 0, sizeof(fut2));
+  fut1.internal_state = &sentinel1;
+  futures[0] = &fut1;
+  futures[1] = NULL;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_curl_send_multi(ctx, loop, &multi, futures));
+  ASSERT(fut1.internal_state == &sentinel1);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_test_get_timer_id(ctx, &tid));
+  ASSERT_EQ(0, tid);
+
+  /* Null requests[1] rolls back slot 0; also test timer cancel failure on
+   * rollback */
+  futures[1] = &fut2;
+  multi.requests[1] = NULL;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_curl_send_multi(ctx, loop, &multi, futures));
+  ASSERT_EQ(0, abstract_http_test_multi_timer_function(ctx, 200));
+  multi.requests[0] = NULL;
+  g_mock_http_loop_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            http_curl_send_multi(ctx, loop, &multi, futures));
+  g_mock_http_loop_fail = 0;
+  multi.requests[0] = &req1;
+  multi.requests[1] = &req2;
+
+  /* 5. Non-head active_tasks unlink + preservation of future->internal_state */
+  free(req1.url);
+  req1.url = NULL;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_strdup("badprotocol://localhost/", &req1.url));
+  memset(&fut1, 0, sizeof(fut1));
+  memset(&fut2, 0, sizeof(fut2));
+  fut1.internal_state = &sentinel1;
+  fut2.internal_state = &sentinel2;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            http_curl_send_multi(ctx, loop, &multi, futures));
+  while (!fut1.is_ready || !fut2.is_ready) {
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_tick(loop));
+  }
+  ASSERT(fut1.internal_state == &sentinel1);
+  ASSERT(fut2.internal_state == &sentinel2);
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, fut1.error_code);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, fut2.error_code);
+  if (fut2.response) {
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(fut2.response));
+    free(fut2.response);
+  }
+
+  /* 5b. curl_unlink_multi_task error percolation on NULL / unlisted private */
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            abstract_http_test_inject_orphan_multi(NULL, 0));
+  g_mock_curl_setopt_fail = 1;
+  g_mock_curl_setopt_count = 0;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM,
+            abstract_http_test_inject_orphan_multi(ctx, 0));
+  g_mock_curl_setopt_fail = 0;
+  g_mock_curl_setopt_count = 0;
+  g_mock_curl_multi_add_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+            abstract_http_test_inject_orphan_multi(ctx, 0));
+  g_mock_curl_multi_add_fail = 0;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_test_inject_orphan_multi(ctx, 0));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            abstract_http_test_multi_timer_cb(loop, 0, ctx));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_test_inject_orphan_multi(ctx, 1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            abstract_http_test_multi_timer_cb(loop, 0, ctx));
+
+  /* 6. http_curl_context_free cancels active timer and frees lingering tasks */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, setup_request(&req1, port));
+  memset(&fut1, 0, sizeof(fut1));
+  memset(&fut2, 0, sizeof(fut2));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            http_curl_send_multi(ctx, loop, &multi, futures));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_test_get_timer_id(ctx, &tid));
+  ASSERT(tid > 0);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_curl_context_free(ctx));
+  ctx = NULL;
+  /* Ticking loop after ctx is freed must not fire stale timer callback */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_tick(loop));
+
+  /* 7. http_curl_context_free percolates timer cancel failure */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_curl_context_init(&ctx2));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_test_set_loop(ctx2, loop));
+  ASSERT_EQ(0, abstract_http_test_multi_timer_function(ctx2, 500));
+  g_mock_http_loop_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, http_curl_context_free(ctx2));
+  g_mock_http_loop_fail = 0;
+  ctx2 = NULL;
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&multi));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req2));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_cookie_jar_free(&jar));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_free(&config));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(loop));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_curl_global_cleanup());
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, mock_server_destroy(server));
+#else
+  SKIP();
+#endif
+  PASS();
+}
+
 SUITE(http_curl_suite) {
   RUN_TEST(test_curl_send_cookies);
   RUN_TEST(test_curl_send_upload_chunked_abort);
@@ -1856,6 +2064,7 @@ SUITE(http_curl_suite) {
   RUN_TEST(test_curl_multi_callbacks_coverage);
   RUN_TEST(test_curl_send_setopt_fail_with_headers);
   RUN_TEST(test_curl_send_multi_cleanup_partial);
+  RUN_TEST(test_curl_cleanup_and_multi_regressions);
   RUN_TEST(test_curl_send_setopt_fail);
   RUN_TEST(test_curl_send_perform_errors);
   RUN_TEST(test_curl_payload_methods);

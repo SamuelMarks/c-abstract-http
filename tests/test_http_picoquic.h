@@ -230,8 +230,10 @@ TEST test_picoquic_h3_loopback_and_branches(void) {
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_picoquic_send(NULL, &req, &res));
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_picoquic_send(ctx, NULL, &res));
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_picoquic_send(ctx, &req, NULL));
-  /* Not configured yet */
+  /* Not configured yet: *res must still be reset to NULL */
+  res = (struct HttpResponse *)(size_t)1;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_picoquic_send(ctx, &req, &res));
+  ASSERT(res == NULL);
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   {
@@ -243,8 +245,10 @@ TEST test_picoquic_h3_loopback_and_branches(void) {
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
               http_picoquic_config_apply(null_quic_ctx, &config));
     req.url = (char *)"https://example.com";
+    res = (struct HttpResponse *)(size_t)1;
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
               http_picoquic_send(null_quic_ctx, &req, &res));
+    ASSERT(res == NULL);
     req.url = NULL;
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
               http_picoquic_context_free(null_quic_ctx));
@@ -374,7 +378,14 @@ TEST test_picoquic_h3_loopback_and_branches(void) {
   req.url = (char *)"https://example.com:59998/fail";
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_picoquic_send(ctx, &req, &res));
   req.url = (char *)"https://example.com:59997/fail";
+  res = (struct HttpResponse *)(size_t)1;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_picoquic_send(ctx, &req, &res));
+  ASSERT(res == NULL);
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+  g_mock_response_free_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_picoquic_send(ctx, &req, &res));
+  g_mock_response_free_fail = 0;
+#endif
 
   for (m = 0; m < sizeof(err_paths) / sizeof(err_paths[0]); ++m) {
     req.url = (char *)(size_t)err_paths[m];
@@ -694,6 +705,12 @@ TEST test_picoquic_fallback_proxy_and_parts(void) {
   ASSERT(http_picoquic_send(ctx, &req, &res) != C_ABSTRACT_HTTP_SUCCESS);
   g_mock_alloc_fail = 0;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_picoquic_send(ctx, &req, &res));
+  free(req.url);
+  req.url = (char *)"invalid-url";
+  res = (struct HttpResponse *)(size_t)1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_picoquic_send(ctx, &req, &res));
+  ASSERT(res == NULL);
+  req.url = NULL;
   g_mock_headers_free_fail = 0;
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
 

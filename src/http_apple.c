@@ -570,8 +570,13 @@ cah_copy_nshttp_headers(CFDictionaryRef hdrs, struct HttpHeaders *out_headers) {
 NO_DISCARD static c_abstract_http_error_t
 cah_urlsession_handle_data(struct AppleURLSessionState *st, id data_task,
                            CFDataRef data) {
-  CFIndex len = CFDataGetLength(data);
-  const UInt8 *bytes = CFDataGetBytePtr(data);
+  CFIndex len;
+  const UInt8 *bytes;
+  if (!st) {
+    return C_ABSTRACT_HTTP_SUCCESS;
+  }
+  len = CFDataGetLength(data);
+  bytes = CFDataGetBytePtr(data);
   if (st->req->on_chunk) {
     c_abstract_http_error_t cb_rc =
         st->req->on_chunk(st->req->on_chunk_user_data, bytes, (size_t)len);
@@ -805,7 +810,11 @@ cah_urlsession_finish_batch_slot(struct AppleURLSessionState *st, id session) {
 NO_DISCARD static c_abstract_http_error_t
 cah_urlsession_handle_complete(struct AppleURLSessionState *st, id session,
                                id task, CFErrorRef error) {
-  c_abstract_http_error_t rc = st->error;
+  c_abstract_http_error_t rc;
+  if (!st) {
+    return C_ABSTRACT_HTTP_SUCCESS;
+  }
+  rc = st->error;
   if (rc == C_ABSTRACT_HTTP_SUCCESS) {
     if (error) {
       CFIndex code = CFErrorGetCode(error);
@@ -1114,42 +1123,44 @@ apple_create_nsurlsession_task(const struct HttpConfig *cfg, id session,
                                const struct HttpRequest *eff_req,
                                struct AppleURLSessionState *st, id *out_task) {
   CFStringRef method_cf = NULL;
-  CFStringRef url_str;
-  CFURLRef url;
+  CFStringRef url_str = NULL;
+  CFURLRef url = NULL;
   CFDataRef upload_data = NULL;
-  id nsreq;
-  id task;
-  size_t i;
-  c_abstract_http_error_t rc;
+  id nsreq = (id)0;
+  id task = (id)0;
+  size_t i = 0;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   rc = apple_method_cfstr(eff_req->method, &method_cf);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     return rc;
   }
 
-  url_str = CFStringCreateWithCString(kCFAllocatorDefault,
-                                      eff_req->url ? eff_req->url : "",
+  if (!eff_req->url || eff_req->url[0] == '\0') {
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  url_str = CFStringCreateWithCString(kCFAllocatorDefault, eff_req->url,
                                       kCFStringEncodingUTF8);
+  if (!url_str) {
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
   url = CFURLCreateWithString(kCFAllocatorDefault, url_str, NULL);
   CFRelease(url_str);
-  if (!url || !eff_req->url || eff_req->url[0] == '\0') {
-    if (url) {
-      CFRelease(url);
-    }
+  url_str = NULL;
+  if (!url) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
 
   st->res = (struct HttpResponse *)malloc(sizeof(struct HttpResponse));
   if (!st->res) {
-    CFRelease(url);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
   rc = http_response_init(st->res);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     free(st->res);
     st->res = NULL;
-    CFRelease(url);
-    return rc;
+    goto cleanup;
   }
 
   if (eff_req->read_chunk) {
@@ -1158,13 +1169,11 @@ apple_create_nsurlsession_task(const struct HttpConfig *cfg, id session,
     for (;;) {
       UInt8 chunk_buf[8192];
       size_t out_read = 0;
-      c_abstract_http_error_t cb_rc =
-          eff_req->read_chunk(eff_req->read_chunk_user_data, chunk_buf,
-                              sizeof(chunk_buf), &out_read);
-      if (cb_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      rc = eff_req->read_chunk(eff_req->read_chunk_user_data, chunk_buf,
+                               sizeof(chunk_buf), &out_read);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
         CFRelease(mut);
-        CFRelease(url);
-        return apple_cleanup_failed_res(&st->res, cb_rc);
+        goto cleanup;
       }
       if (out_read == 0) {
         break;
@@ -1187,18 +1196,13 @@ apple_create_nsurlsession_task(const struct HttpConfig *cfg, id session,
                                         sel_registerName("alloc")),
       sel_registerName("initWithURL:"), url);
   CFRelease(url);
+  url = NULL;
   ((void (*)(id, SEL, CFTypeRef))objc_msgSend)(
       nsreq, sel_registerName("setHTTPMethod:"), method_cf);
 
   rc = apple_apply_nsurl_options(cfg, nsreq);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    if (upload_data) {
-      CFRelease(upload_data);
-    }
-    ((void (*)(id, SEL))objc_msgSend)(nsreq, sel_registerName("release"));
-    CFRelease(st->body_data);
-    st->body_data = NULL;
-    return apple_cleanup_failed_res(&st->res, rc);
+    goto cleanup;
   }
 
   for (i = 0; i < eff_req->headers.count; ++i) {
@@ -1208,6 +1212,16 @@ apple_create_nsurlsession_task(const struct HttpConfig *cfg, id session,
     CFStringRef v = CFStringCreateWithCString(kCFAllocatorDefault,
                                               eff_req->headers.headers[i].value,
                                               kCFStringEncodingUTF8);
+    if (!k || !v) {
+      if (k) {
+        CFRelease(k);
+      }
+      if (v) {
+        CFRelease(v);
+      }
+      rc = C_ABSTRACT_HTTP_ERR_INVAL;
+      goto cleanup;
+    }
     ((void (*)(id, SEL, CFTypeRef, CFTypeRef))objc_msgSend)(
         nsreq, sel_registerName("setValue:forHTTPHeaderField:"), v, k);
     CFRelease(k);
@@ -1218,6 +1232,7 @@ apple_create_nsurlsession_task(const struct HttpConfig *cfg, id session,
     ((void (*)(id, SEL, CFTypeRef))objc_msgSend)(
         nsreq, sel_registerName("setHTTPBody:"), upload_data);
     CFRelease(upload_data);
+    upload_data = NULL;
   }
 
   task = ((id(*)(id, SEL, id))objc_msgSend)(
@@ -1225,8 +1240,25 @@ apple_create_nsurlsession_task(const struct HttpConfig *cfg, id session,
   objc_setAssociatedObject(task, &g_cah_urlsession_state_key, (id)(void *)st,
                            OBJC_ASSOCIATION_ASSIGN);
   ((void (*)(id, SEL))objc_msgSend)(nsreq, sel_registerName("release"));
+  nsreq = (id)0;
   *out_task = task;
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  if (url) {
+    CFRelease(url);
+  }
+  if (upload_data) {
+    CFRelease(upload_data);
+  }
+  if (nsreq) {
+    ((void (*)(id, SEL))objc_msgSend)(nsreq, sel_registerName("release"));
+  }
+  if (st->body_data) {
+    CFRelease(st->body_data);
+    st->body_data = NULL;
+  }
+  return apple_cleanup_failed_res(&st->res, rc);
 }
 
 /**
@@ -1436,25 +1468,57 @@ NO_DISCARD static c_abstract_http_error_t apple_prepare_batch_slot(
 }
 
 /**
- * @brief Tear down an unlaunched `AppleURLSessionBatch`, detaching pipe and
- * waking `loop`.
+ * @brief Tear down an unlaunched `AppleURLSessionBatch`, releasing per-slot
+ * buffers, detaching pipe, and waking `loop`.
  * @param batch Batch to free.
  * @param session Shared `NSURLSession` to cancel (may be nil).
  * @param pool `NSAutoreleasePool` to drain.
- * @param tasks_to_resume Temporary task array to free.
+ * @param tasks_to_resume Temporary task array to detach and free.
+ * @param launched Number of constructed tasks stored in `tasks_to_resume`.
  * @param orig_rc Primary status enum to return if cleanup succeeds.
- * @return Cleanup error if pipe removal/wakeup fails, otherwise `orig_rc`.
+ * @return Cleanup error if slot/pipe/wakeup cleanup fails, otherwise `orig_rc`.
  */
 NO_DISCARD static c_abstract_http_error_t
 apple_abort_empty_batch(struct AppleURLSessionBatch *batch, id session, id pool,
-                        id *tasks_to_resume, c_abstract_http_error_t orig_rc) {
+                        id *tasks_to_resume, size_t launched,
+                        c_abstract_http_error_t orig_rc) {
   struct ModalityEventLoop *loop = batch->loop;
+  c_abstract_http_error_t final_rc = orig_rc;
+  size_t k;
+
+  for (k = 0; k < launched; ++k) {
+    objc_setAssociatedObject(tasks_to_resume[k], &g_cah_urlsession_state_key,
+                             (id)0, OBJC_ASSOCIATION_ASSIGN);
+  }
   if (session) {
     ((void (*)(id, SEL))objc_msgSend)(session,
                                       sel_registerName("invalidateAndCancel"));
   }
   ((void (*)(id, SEL))objc_msgSend)(pool, sel_registerName("drain"));
   free(tasks_to_resume);
+  for (k = 0; k < batch->count; ++k) {
+    struct AppleURLSessionState *st = &batch->tasks[k];
+    int flat = st->flattened;
+    c_abstract_http_error_t saved_rc = final_rc;
+    if (st->body_data) {
+      CFRelease(st->body_data);
+      st->body_data = NULL;
+    }
+    st->flattened = 0;
+    final_rc = apple_cleanup_effective_request(&st->flat_req, flat);
+    if (final_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      saved_rc = final_rc;
+      goto abort_slot_res;
+    }
+  abort_slot_res:;
+    final_rc = apple_cleanup_failed_res(&st->res, saved_rc);
+    if (final_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      saved_rc = final_rc;
+      goto next_abort_slot;
+    }
+  next_abort_slot:;
+    final_rc = saved_rc;
+  }
   if (batch->has_pipe) {
     int rfd = batch->notify_pipe[0];
     int wfd = batch->notify_pipe[1];
@@ -1469,13 +1533,13 @@ apple_abort_empty_batch(struct AppleURLSessionBatch *batch, id session, id pool,
     close(rfd);
     close(wfd);
   }
-  if (loop && orig_rc == C_ABSTRACT_HTTP_SUCCESS) {
+  if (loop && final_rc == C_ABSTRACT_HTTP_SUCCESS) {
     c_abstract_http_error_t wk_rc = http_loop_wakeup(loop);
     if (wk_rc != C_ABSTRACT_HTTP_SUCCESS) {
       return apple_destroy_batch_and_return(batch, wk_rc);
     }
   }
-  return apple_destroy_batch_and_return(batch, orig_rc);
+  return apple_destroy_batch_and_return(batch, final_rc);
 }
 
 /**
@@ -1565,7 +1629,7 @@ NO_DISCARD static c_abstract_http_error_t apple_nsurlsession_send_multi_async(
   rc = apple_configure_session_only(&ctx->config, scfg);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     ((void (*)(id, SEL))objc_msgSend)(del, sel_registerName("release"));
-    return apple_abort_empty_batch(batch, (id)0, pool, tasks_to_resume, rc);
+    return apple_abort_empty_batch(batch, (id)0, pool, tasks_to_resume, 0U, rc);
   }
   session = ((id(*)(Class, SEL, id, id, id))objc_msgSend)(
       objc_getClass("NSURLSession"),
@@ -1580,7 +1644,8 @@ NO_DISCARD static c_abstract_http_error_t apple_nsurlsession_send_multi_async(
     rc = apple_prepare_batch_slot(&ctx->config, session, multi->requests[i],
                                   &batch->tasks[i], futures[i], &task, 0);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return apple_abort_empty_batch(batch, session, pool, tasks_to_resume, rc);
+      return apple_abort_empty_batch(batch, session, pool, tasks_to_resume,
+                                     launched, rc);
     }
     if (task != (id)0) {
       tasks_to_resume[launched++] = task;
@@ -1588,7 +1653,7 @@ NO_DISCARD static c_abstract_http_error_t apple_nsurlsession_send_multi_async(
   }
 
   if (launched == 0) {
-    return apple_abort_empty_batch(batch, session, pool, tasks_to_resume,
+    return apple_abort_empty_batch(batch, session, pool, tasks_to_resume, 0U,
                                    C_ABSTRACT_HTTP_SUCCESS);
   }
 
@@ -1601,15 +1666,18 @@ NO_DISCARD static c_abstract_http_error_t apple_nsurlsession_send_multi_async(
   free(tasks_to_resume);
 
   if (sync_wait) {
+    c_abstract_http_error_t final_wake_rc;
     pthread_mutex_lock(&batch->mtx);
     while (!batch->batch_done) {
       pthread_cond_wait(&batch->cv, &batch->mtx);
     }
+    final_wake_rc = batch->wake_rc;
     pthread_mutex_unlock(&batch->mtx);
     pthread_mutex_destroy(&batch->mtx);
     pthread_cond_destroy(&batch->cv);
     free(batch->tasks);
     free(batch);
+    return final_wake_rc;
   }
 
   return C_ABSTRACT_HTTP_SUCCESS;
@@ -1795,13 +1863,19 @@ NO_DISCARD static c_abstract_http_error_t
 http_apple_cfstream_send(struct HttpTransportContext *ctx,
                          const struct HttpRequest *req,
                          struct HttpResponse **res) {
-  CFURLRef url;
-  CFStringRef urlStr;
+  CFURLRef url = NULL;
+  CFStringRef urlStr = NULL;
   CFStringRef method = NULL;
-  CFHTTPMessageRef requestRef;
-  CFReadStreamRef readStream;
-  size_t i;
-  c_abstract_http_error_t rc;
+  CFHTTPMessageRef requestRef = NULL;
+  CFReadStreamRef readStream = NULL;
+  struct AppleReqState state;
+  CFStreamClientContext clientContext;
+  int stream_opened = 0;
+  size_t i = 0;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+
+  memset(&state, 0, sizeof(state));
+  memset(&clientContext, 0, sizeof(clientContext));
 
   rc = apple_method_cfstr(req->method, &method);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
@@ -1823,48 +1897,46 @@ http_apple_cfstream_send(struct HttpTransportContext *ctx,
 
   urlStr = CFStringCreateWithCString(kCFAllocatorDefault, req->url,
                                      kCFStringEncodingUTF8);
-
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-  if (strcmp(req->url, "http://fail_url_str") == 0) {
+  if (urlStr && strcmp(req->url, "http://fail_url_str") == 0) {
     CFRelease(urlStr);
-    LOG_DEBUG("http_apple_send: Error urlStr is NULL");
-    free(*res);
-    *res = NULL;
-    return C_ABSTRACT_HTTP_ERR_INVAL;
+    urlStr = NULL;
   }
 #endif
+  if (!urlStr) {
+    LOG_DEBUG("http_apple_send: Error urlStr is NULL");
+    rc = C_ABSTRACT_HTTP_ERR_INVAL;
+    goto cleanup;
+  }
 
   url = CFURLCreateWithString(kCFAllocatorDefault, urlStr, NULL);
   CFRelease(urlStr);
-  if (!url) {
-    LOG_DEBUG("http_apple_send: Error url is NULL");
-    free(*res);
-    *res = NULL;
-    return C_ABSTRACT_HTTP_ERR_INVAL;
-  }
+  urlStr = NULL;
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-  if (strcmp(req->url, "http://fail_url") == 0) {
+  if (url && strcmp(req->url, "http://fail_url") == 0) {
     CFRelease(url);
-    LOG_DEBUG("http_apple_send: Error url is NULL");
-    free(*res);
-    *res = NULL;
-    return C_ABSTRACT_HTTP_ERR_INVAL;
+    url = NULL;
   }
 #endif
+  if (!url) {
+    LOG_DEBUG("http_apple_send: Error url is NULL");
+    rc = C_ABSTRACT_HTTP_ERR_INVAL;
+    goto cleanup;
+  }
 
   requestRef = CFHTTPMessageCreateRequest(kCFAllocatorDefault, method, url,
                                           kCFHTTPVersion1_1);
   CFRelease(url);
+  url = NULL;
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-  if (strcmp(req->url, "http://fail_request_ref") == 0) {
+  if (requestRef && strcmp(req->url, "http://fail_request_ref") == 0) {
     CFRelease(requestRef);
     requestRef = NULL;
   }
 #endif
   if (!requestRef) {
-    free(*res);
-    *res = NULL;
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
   for (i = 0; i < req->headers.count; ++i) {
@@ -1890,10 +1962,8 @@ http_apple_cfstream_send(struct HttpTransportContext *ctx,
     }
 #endif
     if (!mutableBodyData) {
-      CFRelease(requestRef);
-      free(*res);
-      *res = NULL;
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
     }
 
     for (;;) {
@@ -1904,10 +1974,8 @@ http_apple_cfstream_send(struct HttpTransportContext *ctx,
                               sizeof(chunkBuf), &out_read);
       if (cb_rc != C_ABSTRACT_HTTP_SUCCESS) {
         CFRelease(mutableBodyData);
-        CFRelease(requestRef);
-        free(*res);
-        *res = NULL;
-        return cb_rc;
+        rc = cb_rc;
+        goto cleanup;
       }
       if (out_read == 0)
         break; /* EOF */
@@ -1929,10 +1997,8 @@ http_apple_cfstream_send(struct HttpTransportContext *ctx,
       }
 #endif
       if (!body) {
-        CFRelease(requestRef);
-        free(*res);
-        *res = NULL;
-        return C_ABSTRACT_HTTP_ERR_NOMEM;
+        rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+        goto cleanup;
       }
       CFHTTPMessageSetBody(requestRef, body);
       CFRelease(body);
@@ -1942,14 +2008,17 @@ http_apple_cfstream_send(struct HttpTransportContext *ctx,
   readStream =
       CFReadStreamCreateForHTTPRequest(kCFAllocatorDefault, requestRef);
   CFRelease(requestRef);
+  requestRef = NULL;
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-  if (strcmp(req->url, "http://fail_read_stream") == 0) {
+  if (readStream && strcmp(req->url, "http://fail_read_stream") == 0) {
     CFRelease(readStream);
     readStream = NULL;
   }
 #endif
-  if (!readStream)
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+  if (!readStream) {
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
+  }
 
   if (!ctx->config.verify_peer) {
     CFMutableDictionaryRef sslSettings = CFDictionaryCreateMutable(
@@ -1962,110 +2031,88 @@ http_apple_cfstream_send(struct HttpTransportContext *ctx,
     CFRelease(sslSettings);
   }
 
+  state.req = req;
+  state.res = res;
+  state.runloop = CFRunLoopGetCurrent();
+  clientContext.info = &state;
+
+  CFReadStreamSetClient(readStream,
+                        kCFStreamEventHasBytesAvailable |
+                            kCFStreamEventErrorOccurred |
+                            kCFStreamEventEndEncountered,
+                        apple_stream_cb, &clientContext);
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+  if (strcmp(req->url, "http://fail_stream_client") == 0) {
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
+#endif
+
+  CFReadStreamScheduleWithRunLoop(readStream, state.runloop,
+                                  kCFRunLoopCommonModes);
+  CFReadStreamOpen(readStream);
+  stream_opened = 1;
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+  if (strcmp(req->url, "http://fail_read_stream_open") == 0) {
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
+  if (strcmp(req->url, "http://fail_cb_rc") == 0 ||
+      strcmp(req->url, "http://fail_after_body") == 0 ||
+      strcmp(req->url, "http://fail_read_negative") == 0 ||
+      strcmp(req->url, "http://fail_body_alloc") == 0) {
+    apple_stream_cb(readStream, kCFStreamEventHasBytesAvailable, &state);
+    rc = state.error;
+    goto cleanup;
+  }
+  if (strcmp(req->url, "http://fail_cb_edges") == 0) {
+    apple_stream_cb(readStream, kCFStreamEventHasBytesAvailable, NULL);
+    state.done = 1;
+    apple_stream_cb(readStream, kCFStreamEventHasBytesAvailable, &state);
+    goto cleanup;
+  }
+  if (strcmp(req->url, "http://fail_runloop_with_body") == 0) {
+    state.bodyData = CFDataCreateMutable(kCFAllocatorDefault, 0);
+    state.error = C_ABSTRACT_HTTP_ERR_IO;
+  } else if (strcmp(req->url, "http://fail_body_malloc") == 0) {
+    state.bodyData = CFDataCreateMutable(kCFAllocatorDefault, 0);
+  } else if (strcmp(req->url, "http://fail_extract_response") == 0) {
+    /* Bypass runloop to test extract_response failure */
+  } else
+#endif
   {
-    struct AppleReqState state;
-    CFStreamClientContext clientContext;
-    c_abstract_http_error_t ext_rc;
-    memset(&clientContext, 0, sizeof(clientContext));
-    memset(&state, 0, sizeof(state));
-    state.req = req;
-    state.res = res;
-    state.runloop = CFRunLoopGetCurrent();
-
-    clientContext.info = &state;
-
-    CFReadStreamSetClient(readStream,
-                          kCFStreamEventHasBytesAvailable |
-                              kCFStreamEventErrorOccurred |
-                              kCFStreamEventEndEncountered,
-                          apple_stream_cb, &clientContext);
-#if defined(C_ABSTRACT_HTTP_TEST_OOM)
-    if (strcmp(req->url, "http://fail_stream_client") == 0) {
-      CFRelease(readStream);
-      return C_ABSTRACT_HTTP_ERR_IO;
-    }
-#endif
-
-    CFReadStreamScheduleWithRunLoop(readStream, state.runloop,
-                                    kCFRunLoopCommonModes);
-
-    CFReadStreamOpen(readStream);
-#if defined(C_ABSTRACT_HTTP_TEST_OOM)
-    if (strcmp(req->url, "http://fail_read_stream_open") == 0) {
-      CFReadStreamUnscheduleFromRunLoop(readStream, state.runloop,
-                                        kCFRunLoopCommonModes);
-      CFRelease(readStream);
-      return C_ABSTRACT_HTTP_ERR_IO;
-    }
-
-    if (strcmp(req->url, "http://fail_cb_rc") == 0) {
-      apple_stream_cb(readStream, kCFStreamEventHasBytesAvailable, &state);
-      CFReadStreamUnscheduleFromRunLoop(readStream, state.runloop,
-                                        kCFRunLoopCommonModes);
-      CFReadStreamClose(readStream);
-      CFRelease(readStream);
-      return state.error;
-    }
-    if (strcmp(req->url, "http://fail_cb_edges") == 0) {
-      apple_stream_cb(readStream, kCFStreamEventHasBytesAvailable, NULL);
-      state.done = 1;
-      apple_stream_cb(readStream, kCFStreamEventHasBytesAvailable, &state);
-      CFReadStreamUnscheduleFromRunLoop(readStream, state.runloop,
-                                        kCFRunLoopCommonModes);
-      CFReadStreamClose(readStream);
-      CFRelease(readStream);
-      return C_ABSTRACT_HTTP_SUCCESS;
-    }
-    if (strcmp(req->url, "http://fail_after_body") == 0 ||
-        strcmp(req->url, "http://fail_read_negative") == 0 ||
-        strcmp(req->url, "http://fail_body_alloc") == 0) {
-      apple_stream_cb(readStream, kCFStreamEventHasBytesAvailable, &state);
-      CFReadStreamUnscheduleFromRunLoop(readStream, state.runloop,
-                                        kCFRunLoopCommonModes);
-      if (state.bodyData)
-        CFRelease(state.bodyData);
-      CFReadStreamClose(readStream);
-      CFRelease(readStream);
-      return state.error;
-    }
-
-    if (strcmp(req->url, "http://fail_runloop_with_body") == 0) {
-      state.bodyData = CFDataCreateMutable(kCFAllocatorDefault, 0);
-      state.error = C_ABSTRACT_HTTP_ERR_IO;
-    } else if (strcmp(req->url, "http://fail_body_malloc") == 0) {
-      state.bodyData = CFDataCreateMutable(kCFAllocatorDefault, 0);
-    } else if (strcmp(req->url, "http://fail_extract_response") == 0) {
-      /* Bypass runloop to test extract_response failure */
-    } else
-#endif
-    {
-      CFRunLoopRun();
-    }
-
-    if (state.error) {
-      if (state.bodyData)
-        CFRelease(state.bodyData);
-      CFReadStreamClose(readStream);
-      CFRelease(readStream);
-      return state.error;
-    }
-
-    ext_rc = apple_extract_response(&state, readStream);
-    if (ext_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      if (state.bodyData)
-        CFRelease(state.bodyData);
-      CFReadStreamClose(readStream);
-      CFRelease(readStream);
-      return ext_rc;
-    }
-
-    if (state.bodyData)
-      CFRelease(state.bodyData);
+    CFRunLoopRun();
   }
 
-  CFReadStreamClose(readStream);
-  CFRelease(readStream);
+  if (state.error != C_ABSTRACT_HTTP_SUCCESS) {
+    rc = state.error;
+    goto cleanup;
+  }
 
+  rc = apple_extract_response(&state, readStream);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+cleanup:
+  if (state.bodyData) {
+    CFRelease(state.bodyData);
+    state.bodyData = NULL;
+  }
+  if (readStream) {
+    if (stream_opened) {
+      CFReadStreamUnscheduleFromRunLoop(readStream, state.runloop,
+                                        kCFRunLoopCommonModes);
+      CFReadStreamClose(readStream);
+    }
+    CFRelease(readStream);
+  }
+  if (requestRef) {
+    CFRelease(requestRef);
+  }
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return apple_cleanup_failed_res(res, rc);
+  }
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -2112,8 +2159,7 @@ apple_cfstream_multi_worker_impl(struct AppleMultiWorkerCtx *wctx) {
 
   for (i = 0; i < wctx->multi->count; ++i) {
     const struct HttpRequest *req = wctx->multi->requests[i];
-    struct HttpResponse *res =
-        (struct HttpResponse *)calloc(1, sizeof(struct HttpResponse));
+    struct HttpResponse *res;
     CFURLRef url;
     CFStringRef urlStr;
     CFStringRef method = NULL;
@@ -2121,7 +2167,16 @@ apple_cfstream_multi_worker_impl(struct AppleMultiWorkerCtx *wctx) {
     CFStreamClientContext clientContext;
     c_abstract_http_error_t m_rc;
 
+    if (!req || !req->url) {
+      wctx->futures[i]->response = NULL;
+      states[i].error = C_ABSTRACT_HTTP_ERR_INVAL;
+      pending--;
+      continue;
+    }
+
+    res = (struct HttpResponse *)calloc(1, sizeof(struct HttpResponse));
     if (!res) {
+      wctx->futures[i]->response = NULL;
       states[i].error = C_ABSTRACT_HTTP_ERR_NOMEM;
       pending--;
       continue;
@@ -2130,10 +2185,12 @@ apple_cfstream_multi_worker_impl(struct AppleMultiWorkerCtx *wctx) {
     m_rc = http_response_init(res);
     if (m_rc != C_ABSTRACT_HTTP_SUCCESS) {
       free(res);
-      free(states);
-      free(streams);
-      free(wctx);
-      return m_rc;
+      wctx->futures[i]->response = NULL;
+      wctx->futures[i]->error_code = (int)m_rc;
+      wctx->futures[i]->is_ready = 1;
+      states[i].error = m_rc;
+      pending--;
+      goto next_cf_item;
     }
 
     wctx->futures[i]->response = res;
@@ -2152,13 +2209,16 @@ apple_cfstream_multi_worker_impl(struct AppleMultiWorkerCtx *wctx) {
     urlStr = CFStringCreateWithCString(kCFAllocatorDefault, req->url,
                                        kCFStringEncodingUTF8);
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-    if (strcmp(req->url, "http://fail_multi_url_str") == 0) {
+    if (urlStr && strcmp(req->url, "http://fail_multi_url_str") == 0) {
       CFRelease(urlStr);
+      urlStr = NULL;
+    }
+#endif
+    if (!urlStr) {
       states[i].error = C_ABSTRACT_HTTP_ERR_INVAL;
       pending--;
       continue;
     }
-#endif
 
     url = CFURLCreateWithString(kCFAllocatorDefault, urlStr, NULL);
     CFRelease(urlStr);
@@ -2300,8 +2360,16 @@ apple_cfstream_multi_worker_impl(struct AppleMultiWorkerCtx *wctx) {
       if (states[i].bodyData) {
         CFRelease(states[i].bodyData);
       }
-
-      wctx->futures[i]->error_code = states[i].error;
+      if (states[i].error != C_ABSTRACT_HTTP_SUCCESS &&
+          wctx->futures[i]->response) {
+        states[i].error = apple_cleanup_failed_res(&wctx->futures[i]->response,
+                                                   states[i].error);
+        if (states[i].error != C_ABSTRACT_HTTP_SUCCESS) {
+          LOG_DEBUG("apple_cfstream_multi_worker_impl: cleaned failed res (%d)",
+                    (int)states[i].error);
+        }
+      }
+      wctx->futures[i]->error_code = (int)states[i].error;
       wctx->futures[i]->is_ready = 1;
     }
 
@@ -2420,8 +2488,9 @@ http_apple_context_free(struct HttpTransportContext *ctx) {
 #endif
     rch = http_config_free(&ctx->config);
     if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-      goto finish_apple_free;
+      goto release_apple_tls;
     }
+  release_apple_tls:;
     trc = apple_release_tls_handles(ctx);
     if (trc != C_ABSTRACT_HTTP_SUCCESS) {
       goto finish_apple_free;
@@ -2588,6 +2657,7 @@ static int math_apple_sec1_to_x963(const unsigned char *der, size_t der_len,
 NO_DISCARD static c_abstract_http_error_t
 apple_apply_tls_materials(struct HttpTransportContext *ctx,
                           const struct HttpConfig *config) {
+  CFMutableArrayRef anchors = NULL;
   c_abstract_http_error_t rc;
 
   if ((config->client_cert_path && !config->client_key_path) ||
@@ -2631,21 +2701,19 @@ apple_apply_tls_materials(struct HttpTransportContext *ctx,
   }
 
   if (config->ca_path || (config->ca_buffer && config->ca_buffer_len > 0U)) {
-    CFMutableArrayRef anchors =
+    anchors =
         CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
     if (config->ca_path) {
       unsigned char *fbuf = NULL;
       size_t flen = 0;
       rc = c_abstract_http_read_file_bytes(config->ca_path, &fbuf, &flen);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        CFRelease(anchors);
-        return rc;
+        goto cleanup;
       }
       rc = apple_append_ca_anchor(anchors, fbuf, flen);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
         free(fbuf);
-        CFRelease(anchors);
-        return rc;
+        goto cleanup;
       }
       free(fbuf);
     }
@@ -2653,11 +2721,9 @@ apple_apply_tls_materials(struct HttpTransportContext *ctx,
       rc = apple_append_ca_anchor(anchors, config->ca_buffer,
                                   config->ca_buffer_len);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        CFRelease(anchors);
-        return rc;
+        goto cleanup;
       }
     }
-    ctx->ca_anchors = anchors;
   }
 
   if (config->client_cert_path && config->client_key_path) {
@@ -2670,12 +2736,12 @@ apple_apply_tls_materials(struct HttpTransportContext *ctx,
     rc =
         c_abstract_http_read_file_bytes(config->client_cert_path, &cbuf, &clen);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
     rc = c_abstract_http_read_file_bytes(config->client_key_path, &kbuf, &klen);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       free(cbuf);
-      return rc;
+      goto cleanup;
     }
 
     pfx_cf = CFDataCreate(kCFAllocatorDefault, cbuf, (CFIndex)clen);
@@ -2691,7 +2757,7 @@ apple_apply_tls_materials(struct HttpTransportContext *ctx,
         CFRelease(pfx_cf);
         free(cbuf);
         free(kbuf);
-        return rc;
+        goto cleanup;
       }
       if (!ctx->client_identity) {
         rc = apple_try_p12_import(pfx_cf, "", 0U, &ctx->client_identity);
@@ -2699,7 +2765,7 @@ apple_apply_tls_materials(struct HttpTransportContext *ctx,
           CFRelease(pfx_cf);
           free(cbuf);
           free(kbuf);
-          return rc;
+          goto cleanup;
         }
       }
     }
@@ -2708,10 +2774,7 @@ apple_apply_tls_materials(struct HttpTransportContext *ctx,
     if (ctx->client_identity) {
       free(cbuf);
       free(kbuf);
-      return C_ABSTRACT_HTTP_SUCCESS;
-    }
-
-    {
+    } else {
       unsigned char *cder = NULL;
       size_t cder_len = 0;
       unsigned char *kder = NULL;
@@ -2728,21 +2791,21 @@ apple_apply_tls_materials(struct HttpTransportContext *ctx,
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
         free(cbuf);
         free(kbuf);
-        return rc;
+        goto cleanup;
       }
       free(cbuf);
       rc = c_abstract_http_pem_or_der_decode(kbuf, klen, &kder, &kder_len);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
         free(kbuf);
         free(cder);
-        return rc;
+        goto cleanup;
       }
       free(kbuf);
       rc = c_abstract_http_pkcs8_unwrap_key(kder, kder_len, &ukey, &ukey_len);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
         free(kder);
         free(cder);
-        return rc;
+        goto cleanup;
       }
 
       cert_cf = CFDataCreate(kCFAllocatorDefault, cder, (CFIndex)cder_len);
@@ -2754,7 +2817,8 @@ apple_apply_tls_materials(struct HttpTransportContext *ctx,
       CFRelease(cert_cf);
       if (!cert_ref) {
         CFRelease(key_cf);
-        return C_ABSTRACT_HTTP_ERR_ACCES;
+        rc = C_ABSTRACT_HTTP_ERR_ACCES;
+        goto cleanup;
       }
 
       kattrs = CFDictionaryCreateMutable(kCFAllocatorDefault, 2,
@@ -2780,18 +2844,27 @@ apple_apply_tls_materials(struct HttpTransportContext *ctx,
       CFRelease(key_cf);
       if (!key_ref) {
         CFRelease(cert_ref);
-        return C_ABSTRACT_HTTP_ERR_ACCES;
+        rc = C_ABSTRACT_HTTP_ERR_ACCES;
+        goto cleanup;
       }
       ctx->client_identity =
           SecIdentityCreate(kCFAllocatorDefault, cert_ref, key_ref);
       CFRelease(key_ref);
       CFRelease(cert_ref);
       if (!ctx->client_identity) {
-        return C_ABSTRACT_HTTP_ERR_ACCES;
+        rc = C_ABSTRACT_HTTP_ERR_ACCES;
+        goto cleanup;
       }
     }
   }
+  ctx->ca_anchors = anchors;
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  if (anchors) {
+    CFRelease(anchors);
+  }
+  return rc;
 }
 
 NO_DISCARD c_abstract_http_error_t http_apple_config_apply(
@@ -3105,6 +3178,7 @@ static void cah_test_auth_block_invoke(void *blk_ptr, long disp, id cred) {
  * @param ctx Associated Apple transport context (may be NULL).
  * @param mode `1`=`didCompleteWithError:` `-1202`, `2`=`-999` after challenge
  * cancel, `3`=enable `s_mock_apple_release_tls_fail`, `4`=reset fault flag,
+ * `5`=detached nil-state delegate callbacks, `6`=SPKI pin guard checks,
  * `10`=ServerTrust challenge, `11`=ClientCertificate challenge, `12`=HTTPBasic.
  * @param cert_der Optional DER X.509 certificate for `SecTrustRef` (`mode 10`).
  * @param cert_der_len Byte length of @p cert_der.
@@ -3159,21 +3233,22 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_apple_tls_challenge(
     if (mode != 5) {
       cferr = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainCFNetwork,
                             mode == 1 ? (CFIndex)-1202 : (CFIndex)-999, NULL);
+    } else {
+      cah_urlsession_did_receive_data((id)0, (SEL)0, fake_sess, (id)0, (id)0);
+      cah_urlsession_did_complete((id)0, (SEL)0, fake_sess, (id)0, (id)0);
     }
     rc = cah_urlsession_handle_complete(&st, fake_sess, (id)0, cferr);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      if (cferr) {
-        CFRelease(cferr);
-      }
-      ((void (*)(id, SEL))objc_msgSend)(pool, sel_registerName("drain"));
-      pthread_mutex_destroy(&st.mtx);
-      pthread_cond_destroy(&st.cv);
-      return rc;
+      goto cleanup_mode125;
+    }
+  cleanup_mode125:
+    if (cferr) {
+      CFRelease(cferr);
     }
     ((void (*)(id, SEL))objc_msgSend)(pool, sel_registerName("drain"));
     pthread_mutex_destroy(&st.mtx);
     pthread_cond_destroy(&st.cv);
-    return C_ABSTRACT_HTTP_SUCCESS;
+    return rc;
   }
   if (mode == 6) {
     if (cert_der) {

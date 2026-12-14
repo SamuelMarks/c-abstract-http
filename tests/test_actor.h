@@ -564,6 +564,125 @@ TEST test_actor_mock_nulls(void) {
   PASS();
 }
 
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+NO_DISCARD extern c_abstract_http_error_t
+c_abstract_http_test_set_actor_purge_fail(int v);
+#endif
+
+TEST test_actor_find_or_spawn_and_purge(void) {
+  struct AbstractHttpMessageBus *bus = NULL;
+  struct AbstractHttpActor *a1 = NULL;
+  struct AbstractHttpActor *a2 = NULL;
+  struct AbstractHttpActor *a2_reused = NULL;
+  struct TestActorState st1 = {0, 0};
+  struct TestActorState st2 = {0, 0};
+  struct TestActorState st2_new = {0, 0};
+  struct AbstractHttpMessage msg;
+  void *got_state = NULL;
+  int processed = 0;
+
+  memset(&msg, 0, sizeof(msg));
+
+  /* Invalid arguments */
+  ASSERT_EQ(
+      C_ABSTRACT_HTTP_ERR_INVAL,
+      abstract_http_actor_find_or_spawn(NULL, "w", dummy_handler, NULL, &a1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_message_bus_init(&bus));
+  ASSERT_EQ(
+      C_ABSTRACT_HTTP_ERR_INVAL,
+      abstract_http_actor_find_or_spawn(bus, NULL, dummy_handler, NULL, &a1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            abstract_http_actor_find_or_spawn(bus, "w", NULL, NULL, &a1));
+  ASSERT_EQ(
+      C_ABSTRACT_HTTP_ERR_INVAL,
+      abstract_http_actor_find_or_spawn(bus, "w", dummy_handler, NULL, NULL));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            abstract_http_actor_purge_messages(
+                NULL, (const struct AbstractHttpActor *)(size_t)1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+            abstract_http_actor_purge_messages(bus, NULL));
+
+  /* Spawn a1 ("other") then find_or_spawn a2 ("worker") and reuse it */
+  ASSERT_EQ(
+      C_ABSTRACT_HTTP_SUCCESS,
+      abstract_http_actor_spawn(bus, "other", mock_actor_handler, &st1, &a1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_actor_find_or_spawn(bus, "worker", mock_actor_handler,
+                                              &st2, &a2));
+  ASSERT(a2 != NULL && a2 != a1);
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_actor_find_or_spawn(bus, "worker", mock_actor_handler,
+                                              &st2_new, &a2_reused));
+  ASSERT_EQ(a2, a2_reused);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_actor_get_state(a2_reused, &got_state));
+  ASSERT_EQ((void *)&st2_new, got_state);
+
+  /* Purge when target message is at head (prev == NULL) */
+  msg.type = ABSTRACT_HTTP_MSG_HTTP_SEND;
+  msg.sender = a1;
+  msg.receiver = a2;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_actor_send(bus, &msg));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_actor_purge_messages(bus, a2));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_message_bus_process(bus, &processed));
+  ASSERT_EQ(0, processed);
+  ASSERT_EQ(0, st2_new.received_messages);
+
+  /* Purge when target messages are interleaved and at tail (prev != NULL) */
+  msg.receiver = a1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_actor_send(bus, &msg));
+  msg.receiver = a2;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_actor_send(bus, &msg));
+  msg.receiver = a1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_actor_send(bus, &msg));
+  msg.receiver = a2;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_actor_send(bus, &msg));
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_actor_purge_messages(bus, a2));
+
+  /* Enqueue one more message for a1 to verify bus->tail remained valid */
+  msg.receiver = a1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_actor_send(bus, &msg));
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            abstract_http_message_bus_process(bus, &processed));
+  ASSERT_EQ(3, processed);
+  ASSERT_EQ(3, st1.received_messages);
+  ASSERT_EQ(0, st2_new.received_messages);
+
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_actor_purge_fail(1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+            abstract_http_actor_purge_messages(bus, a2));
+#endif
+
+  /* Hook branches for find_or_spawn and purge_messages */
+  {
+    struct AbstractHttpActorHooks hooks;
+    struct AbstractHttpActorHooks zero_hooks;
+    struct AbstractHttpActor *hook_actor = NULL;
+    memset(&hooks, 0, sizeof(hooks));
+    memset(&zero_hooks, 0, sizeof(zero_hooks));
+    hooks.actor_spawn = mock_actor_spawn;
+    hooks.actor_send = mock_actor_send;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_actor_set_hooks(&hooks));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_actor_find_or_spawn(
+                                           bus, "h", NULL, NULL, &hook_actor));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              abstract_http_actor_purge_messages(bus, hook_actor));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              abstract_http_actor_set_hooks(&zero_hooks));
+  }
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_message_bus_free(bus));
+  PASS();
+}
+
 SUITE(actor_suite) {
   RUN_TEST(test_actor_getters);
   RUN_TEST(test_actor_queued_free_and_tail);
@@ -576,6 +695,7 @@ SUITE(actor_suite) {
   RUN_TEST(test_actor_capacity);
   RUN_TEST(test_actor_handler_fail);
   RUN_TEST(test_actor_mock_nulls);
+  RUN_TEST(test_actor_find_or_spawn_and_purge);
 }
 
 #ifdef __cplusplus

@@ -47,6 +47,7 @@ extern int g_mock_libuv_alloc_fail;
 #define UV_RUN_DEFAULT 0
 #define UV_RUN_NOWAIT 1
 #define UV_EOF (-4095)
+#define UV_EALREADY (-4084)
 #define UV_ENOBUFS (-4060)
 
 typedef unsigned long ULONG;
@@ -57,6 +58,7 @@ typedef struct uv_buf_s {
 } uv_buf_t;
 
 struct uv_handle_s;
+struct uv_req_s;
 struct uv_stream_s;
 struct uv_tcp_s;
 struct uv_connect_s;
@@ -66,6 +68,7 @@ struct uv_write_s;
 struct uv_loop_s;
 
 typedef struct uv_handle_s uv_handle_t;
+typedef struct uv_req_s uv_req_t;
 typedef struct uv_stream_s uv_stream_t;
 typedef struct uv_loop_s uv_loop_t;
 
@@ -84,6 +87,10 @@ struct uv_handle_s {
   void *data;
   uv_loop_t *loop;
   int is_closing;
+};
+
+struct uv_req_s {
+  void *data;
 };
 
 struct uv_stream_s {
@@ -213,6 +220,17 @@ static void uv_close(uv_handle_t *handle, uv_close_cb close_cb) {
   close_cb(handle);
 }
 
+static int uv_is_closing(const uv_handle_t *handle) {
+  return handle->is_closing;
+}
+
+static int uv_cancel(uv_req_t *req) {
+  uv_getaddrinfo_t *r = (uv_getaddrinfo_t *)req;
+  r->resolved = 1;
+  r->cb = NULL;
+  return 0;
+}
+
 static void uv_freeaddrinfo(struct addrinfo *ai) {
   if (ai) {
     free(ai->ai_addr);
@@ -285,6 +303,10 @@ static int uv_read_start(uv_stream_t *stream, uv_alloc_cb alloc_cb,
   stream->read_cb = read_cb;
   if (stream->loop) {
     stream->loop->tcp = (uv_tcp_t *)stream;
+  }
+  if (g_mock_libuv_read_fail == 3) {
+    g_mock_libuv_read_fail = 0;
+    return UV_EALREADY;
   }
   return 0;
 }
@@ -397,7 +419,7 @@ static void mock_uv_drive_tcp(uv_loop_t *loop, uv_tcp_t *tcp,
     }
   }
 
-  if (tcp->write_req && tcp->write_req->write_cb) {
+  if (tcp->write_req && tcp->write_req->write_cb && !tcp->is_closing) {
     uv_write_t *wreq = tcp->write_req;
     uv_write_cb wcb = wreq->write_cb;
     tcp->write_req = NULL;
@@ -570,6 +592,7 @@ static int uv_run(uv_loop_t *loop, int mode) {
     mock_uv_drive_tcp(loop, loop->tcp, loop->resolver);
   }
 
+  loop->stop = 0;
   return 0;
 }
 

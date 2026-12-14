@@ -14,6 +14,7 @@
 
 /* clang-format off */
 #include "http_types.h"
+#include "http_fs.h"
 #if defined(C_ABSTRACT_HTTP_MULTIPLATFORM_INTEGRATION) || !defined(C_ABSTRACT_HTTP_NO_MULTIPLATFORM_INTEGRATION)
 #include "cmp_integration.h"
 #endif
@@ -81,6 +82,7 @@
 
 /* Core implementations */
 #include "../../src/http_types.c"
+#include "../../src/http_fs.c"
 #if defined(C_ABSTRACT_HTTP_MULTIPLATFORM_INTEGRATION) || !defined(C_ABSTRACT_HTTP_NO_MULTIPLATFORM_INTEGRATION)
 #include "../../src/cmp_integration.c"
 #endif

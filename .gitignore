@@ -5,6 +5,11 @@ vcpkg
 build/
 build-*/
 build_*/
+build_clang
+build_dos_watcom
+build_gcc
+build_msvc_wine_shared
+build_msvc_wine_static
 out/
 bin/
 

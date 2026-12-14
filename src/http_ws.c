@@ -291,40 +291,57 @@ ws_fail_upgraded_socket(struct ws_stream_ctx *sctx,
  */
 NO_DISCARD static c_abstract_http_error_t
 ws_stream_ctx_free(struct ws_stream_ctx *sctx) {
+  c_abstract_http_error_t sc_rc = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t pr_rc = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t m_rc = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t c_rc = C_ABSTRACT_HTTP_SUCCESS;
+
   if (!sctx)
     return C_ABSTRACT_HTTP_SUCCESS;
-  {
-    c_abstract_http_error_t sc_rc;
-    sc_rc = ws_close_upgraded_socket(sctx);
-    if (sc_rc != C_ABSTRACT_HTTP_SUCCESS)
-      return sc_rc;
+
+  sc_rc = ws_close_upgraded_socket(sctx);
+  if (sc_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto ws_free_parser;
   }
+ws_free_parser:;
   if (sctx->has_async_parser) {
-    c_abstract_http_error_t pr_rc;
     sctx->has_async_parser = 0;
     pr_rc = ws_parser_destroy(&sctx->async_parser);
-    if (pr_rc != C_ABSTRACT_HTTP_SUCCESS)
-      return pr_rc;
+    if (pr_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto ws_free_mutex;
+    }
   }
+ws_free_mutex:;
   if (sctx->mutex) {
     struct AbstractHttpMutex *m = sctx->mutex;
-    c_abstract_http_error_t rc;
     sctx->mutex = NULL;
-    rc = abstract_http_mutex_free(m);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS)
-      return rc;
+    m_rc = abstract_http_mutex_free(m);
+    if (m_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto ws_free_cond;
+    }
   }
+ws_free_cond:;
   if (sctx->cond) {
     struct AbstractHttpCond *c = sctx->cond;
-    c_abstract_http_error_t rc;
     sctx->cond = NULL;
-    rc = abstract_http_cond_free(c);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS)
-      return rc;
+    c_rc = abstract_http_cond_free(c);
+    if (c_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto ws_free_mem;
+    }
   }
+ws_free_mem:;
   if (sctx->queue)
     free(sctx->queue);
   free(sctx);
+
+  if (sc_rc != C_ABSTRACT_HTTP_SUCCESS)
+    return sc_rc;
+  if (pr_rc != C_ABSTRACT_HTTP_SUCCESS)
+    return pr_rc;
+  if (m_rc != C_ABSTRACT_HTTP_SUCCESS)
+    return m_rc;
+  if (c_rc != C_ABSTRACT_HTTP_SUCCESS)
+    return c_rc;
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -346,11 +363,13 @@ ws_cond_init_checked(struct AbstractHttpCond **cond) {
 NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_init(
     struct HttpRequest *req, const struct c_abstract_http_ws_config *config) {
   char key[25] = {0};
-  c_abstract_http_error_t res;
+  c_abstract_http_error_t res = C_ABSTRACT_HTTP_SUCCESS;
+  int created_ctx = 0;
 
   if (!req)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
+  created_ctx = (req->ws_ctx == NULL) ? 1 : 0;
   if (!req->ws_ctx) {
     struct ws_stream_ctx *sctx =
         (struct ws_stream_ctx *)calloc(1, sizeof(struct ws_stream_ctx));
@@ -411,30 +430,30 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_init(
   }
 
   res = ws_generate_key(key);
-  if (res != 0)
-    return res;
+  if (res != C_ABSTRACT_HTTP_SUCCESS)
+    goto cleanup;
 
   res = http_headers_add(&req->headers, "Upgrade", "websocket");
-  if (res != 0)
-    return res;
+  if (res != C_ABSTRACT_HTTP_SUCCESS)
+    goto cleanup;
 
   res = http_headers_add(&req->headers, "Connection", "Upgrade");
-  if (res != 0)
-    return res;
+  if (res != C_ABSTRACT_HTTP_SUCCESS)
+    goto cleanup;
 
   res = http_headers_add(&req->headers, "Sec-WebSocket-Key", key);
-  if (res != 0)
-    return res;
+  if (res != C_ABSTRACT_HTTP_SUCCESS)
+    goto cleanup;
 
   res = http_headers_add(&req->headers, "Sec-WebSocket-Version", "13");
-  if (res != 0)
-    return res;
+  if (res != C_ABSTRACT_HTTP_SUCCESS)
+    goto cleanup;
 
   if (config && config->subprotocols) {
     res = http_headers_add(&req->headers, "Sec-WebSocket-Protocol",
                            config->subprotocols);
-    if (res != 0)
-      return res;
+    if (res != C_ABSTRACT_HTTP_SUCCESS)
+      goto cleanup;
   }
 
   if (config && config->custom_headers) {
@@ -442,13 +461,27 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_init(
     while (config->custom_headers[i] && config->custom_headers[i + 1]) {
       res = http_headers_add(&req->headers, config->custom_headers[i],
                              config->custom_headers[i + 1]);
-      if (res != 0)
-        return res;
+      if (res != C_ABSTRACT_HTTP_SUCCESS)
+        goto cleanup;
       i += 2;
     }
   }
 
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  if (created_ctx && req->ws_ctx) {
+    struct ws_stream_ctx *sctx = (struct ws_stream_ctx *)req->ws_ctx;
+    c_abstract_http_error_t frc;
+    req->ws_ctx = NULL;
+    req->read_chunk = NULL;
+    req->read_chunk_user_data = NULL;
+    frc = ws_stream_ctx_free(sctx);
+    if (frc != C_ABSTRACT_HTTP_SUCCESS) {
+      return frc;
+    }
+  }
+  return res;
 }
 
 uint16_t math_ws_htons(uint16_t hostshort) {
@@ -983,44 +1016,18 @@ ws_sync_upgraded_socket_loop(struct HttpClient *client, struct HttpRequest *req,
                              void *user_data, volatile int *exit_flag);
 
 /* Execute a synchronous WebSocket read loop */
-/**
- * @brief Destroy sync WebSocket parser and response, propagating cleanup
- * errors.
- * @param parser Active WebSocket parser context.
- * @param res Heap-allocated HTTP response to release.
- * @param primary_rc Primary status to return when cleanup succeeds.
- * @return Cleanup error or `primary_rc`.
- */
-NO_DISCARD static c_abstract_http_error_t
-ws_cleanup_sync_res(struct ws_parser_ctx *parser, struct HttpResponse *res,
-                    c_abstract_http_error_t primary_rc) {
-  c_abstract_http_error_t rch = ws_parser_destroy(parser);
-  if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-    goto free_res;
-  }
-free_res:;
-  {
-    c_abstract_http_error_t rc_tmp = http_response_free(res);
-    if (rc_tmp != C_ABSTRACT_HTTP_SUCCESS) {
-      free(res);
-      return rc_tmp;
-    }
-  }
-  free(res);
-  if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-    return rch;
-  }
-  return primary_rc;
-}
-
 NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_sync_read_loop(
     struct HttpClient *client, struct HttpRequest *req,
     c_abstract_http_ws_on_message on_msg, c_abstract_http_ws_on_error on_err,
     c_abstract_http_ws_on_close on_close, void *user_data,
     volatile int *exit_flag) {
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t p_rc = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t r_rc = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t w_rc = C_ABSTRACT_HTTP_SUCCESS;
   struct HttpResponse *res = NULL;
   struct ws_parser_ctx parser;
+  int parser_inited = 0;
   cah_cppcheck_mut_ptr(exit_flag);
 
   if (!client || !req) {
@@ -1038,77 +1045,79 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_sync_read_loop(
 
   rc = c_abstract_http_ws_init(req, NULL);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    if (on_err) {
-      c_abstract_http_error_t err_rc = on_err(rc, user_data);
-      if (err_rc != C_ABSTRACT_HTTP_SUCCESS)
-        return err_rc;
-    }
-    return rc;
+    goto notify_err;
   }
 
   rc = ws_parser_init(&parser, on_msg, on_err, on_close, user_data);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    if (on_err) {
-      c_abstract_http_error_t err_rc = on_err(rc, user_data);
-      if (err_rc != C_ABSTRACT_HTTP_SUCCESS)
-        return err_rc;
-    }
-    return rc;
+    goto notify_err;
   }
+  parser_inited = 1;
 
   rc = client->send(client->transport, req, &res);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS || !res) {
-    {
-      c_abstract_http_error_t rch = ws_parser_destroy(&parser);
-      if (rch != C_ABSTRACT_HTTP_SUCCESS)
-        return rch;
-    }
-    if (on_err) {
-      c_abstract_http_error_t err_rc = on_err(rc, user_data);
-      if (err_rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return err_rc;
-      }
-    }
-    return rc;
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto notify_err;
+  }
+  if (!res) {
+    goto notify_err;
   }
 
   if (res->body && res->body_len > 0) {
     rc = ws_parser_feed(&parser, (const unsigned char *)res->body,
                         res->body_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      if (on_err) {
-        c_abstract_http_error_t err_rc = on_err(rc, user_data);
-        if (err_rc != C_ABSTRACT_HTTP_SUCCESS) {
-          return ws_cleanup_sync_res(&parser, res, err_rc);
-        }
-      }
-      return ws_cleanup_sync_res(&parser, res, rc);
+      goto notify_err;
     }
-  }
-
-  rc = ws_cleanup_sync_res(&parser, res, C_ABSTRACT_HTTP_SUCCESS);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
   }
 
   if (on_close) {
-    c_abstract_http_error_t cls_rc = on_close(200, user_data);
-    if (cls_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return cls_rc;
+    rc = on_close(200, user_data);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup;
     }
   }
+  goto cleanup;
 
-  if (req->ws_ctx) {
-    {
-      c_abstract_http_error_t rch =
-          ws_stream_ctx_free((struct ws_stream_ctx *)req->ws_ctx);
-      if (rch != C_ABSTRACT_HTTP_SUCCESS)
-        return rch;
+notify_err:;
+  if (on_err) {
+    c_abstract_http_error_t saved_err = rc;
+    rc = on_err(saved_err, user_data);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup;
     }
-    req->ws_ctx = NULL;
+    rc = saved_err;
   }
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+cleanup:;
+  if (parser_inited) {
+    p_rc = ws_parser_destroy(&parser);
+    if (p_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup_res;
+    }
+  }
+cleanup_res:;
+  if (res) {
+    struct HttpResponse *tmp_res = res;
+    res = NULL;
+    r_rc = http_response_free(tmp_res);
+    if (r_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      free(tmp_res);
+      goto cleanup_ws;
+    }
+    free(tmp_res);
+  }
+cleanup_ws:;
+  w_rc = c_abstract_http_ws_free(req);
+  if (w_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return w_rc;
+  }
+  if (p_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return p_rc;
+  }
+  if (r_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return r_rc;
+  }
+  return rc;
 }
 
 /**
@@ -1623,7 +1632,10 @@ ws_perform_101_handshake(const struct HttpRequest *req,
   size_t i;
   int off = 0;
   int sock_fd = -1;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+#if defined(_WIN32)
+  int wsa_started = 0;
+#endif
 
 #if defined(_WIN32)
   {
@@ -1631,12 +1643,13 @@ ws_perform_101_handshake(const struct HttpRequest *req,
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
       return C_ABSTRACT_HTTP_ERR_IO;
     }
+    wsa_started = 1;
   }
 #endif
 
   rc = http_headers_get(&req->headers, "Sec-WebSocket-Key", &client_key);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
 
   memset(&addr, 0, sizeof(addr));
@@ -1652,7 +1665,8 @@ ws_perform_101_handshake(const struct HttpRequest *req,
       memcpy(&first_addr, (const void *)he->h_addr_list, sizeof(first_addr));
     }
     if (!first_addr) {
-      return C_ABSTRACT_HTTP_ERR_IO;
+      rc = C_ABSTRACT_HTTP_ERR_IO;
+      goto cleanup;
     }
     memcpy(&addr.sin_addr, first_addr, (size_t)he->h_length);
 #else
@@ -1662,7 +1676,8 @@ ws_perform_101_handshake(const struct HttpRequest *req,
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(host, NULL, &hints, &ai_res) != 0 || !ai_res) {
-      return C_ABSTRACT_HTTP_ERR_IO;
+      rc = C_ABSTRACT_HTTP_ERR_IO;
+      goto cleanup;
     }
     memcpy(&addr, ai_res->ai_addr, sizeof(struct sockaddr_in));
     addr.sin_port = math_ws_htons((uint16_t)port);
@@ -1672,7 +1687,8 @@ ws_perform_101_handshake(const struct HttpRequest *req,
 
   sock_fd = (int)socket(AF_INET, SOCK_STREAM, 0);
   if (sock_fd < 0) {
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
 #if defined(SO_NOSIGPIPE)
   {
@@ -1686,7 +1702,8 @@ ws_perform_101_handshake(const struct HttpRequest *req,
 #else
   if (connect(sock_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 #endif
-    return ws_close_fd_and_return(sock_fd, C_ABSTRACT_HTTP_ERR_CONNREFUSED);
+    rc = C_ABSTRACT_HTTP_ERR_CONNREFUSED;
+    goto cleanup;
   }
 
   if (is_tls) {
@@ -1694,13 +1711,13 @@ ws_perform_101_handshake(const struct HttpRequest *req,
     rc = sctx->tls_hooks.open(sctx->tls_hooks.provider_data, sock_fd, host,
                               config, &tls_sess);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return ws_close_fd_and_return(sock_fd, rc);
+      goto cleanup;
     }
     while (hwant != 0) {
       hwant = 0;
       rc = sctx->tls_hooks.handshake(tls_sess, &hwant);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return ws_close_tls_and_fd(&sctx->tls_hooks, tls_sess, sock_fd, rc);
+        goto cleanup;
       }
     }
   }
@@ -1743,11 +1760,11 @@ ws_perform_101_handshake(const struct HttpRequest *req,
       rc = sctx->tls_hooks.write(tls_sess, req_buf + sent, (size_t)off - sent,
                                  &nw, &twant);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return ws_close_tls_and_fd(&sctx->tls_hooks, tls_sess, sock_fd, rc);
+        goto cleanup;
       }
       if (nw == 0 && twant == 0) {
-        return ws_close_tls_and_fd(&sctx->tls_hooks, tls_sess, sock_fd,
-                                   C_ABSTRACT_HTTP_ERR_IO);
+        rc = C_ABSTRACT_HTTP_ERR_IO;
+        goto cleanup;
       }
       sent += nw;
     }
@@ -1756,10 +1773,11 @@ ws_perform_101_handshake(const struct HttpRequest *req,
     int hs_wb = 0;
     rc = ws_sock_send(sock_fd, req_buf, (size_t)off, &hs_sent, &hs_wb);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return ws_close_fd_and_return(sock_fd, rc);
+      goto cleanup;
     }
     if (hs_sent == 0U) {
-      return ws_close_fd_and_return(sock_fd, C_ABSTRACT_HTTP_ERR_IO);
+      rc = C_ABSTRACT_HTTP_ERR_IO;
+      goto cleanup;
     }
   }
 
@@ -1770,7 +1788,7 @@ ws_perform_101_handshake(const struct HttpRequest *req,
       rc = sctx->tls_hooks.read(tls_sess, rx_buf + rx_len,
                                 sizeof(rx_buf) - 1U - rx_len, &nr, &twant);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return ws_close_tls_and_fd(&sctx->tls_hooks, tls_sess, sock_fd, rc);
+        goto cleanup;
       }
       if (nr == 0 && twant == 0) {
         break;
@@ -1797,8 +1815,8 @@ ws_perform_101_handshake(const struct HttpRequest *req,
   }
 
   if (!hdr_end || strncmp(rx_buf, "HTTP/1.1 101", 12) != 0) {
-    return ws_close_tls_and_fd(&sctx->tls_hooks, tls_sess, sock_fd,
-                               C_ABSTRACT_HTTP_ERR_WS_HANDSHAKE);
+    rc = C_ABSTRACT_HTTP_ERR_WS_HANDSHAKE;
+    goto cleanup;
   }
 
   {
@@ -1830,13 +1848,13 @@ ws_perform_101_handshake(const struct HttpRequest *req,
   }
 
   if (!accept_hdr) {
-    return ws_close_tls_and_fd(&sctx->tls_hooks, tls_sess, sock_fd,
-                               C_ABSTRACT_HTTP_ERR_WS_HANDSHAKE);
+    rc = C_ABSTRACT_HTTP_ERR_WS_HANDSHAKE;
+    goto cleanup;
   }
 
   rc = ws_verify_accept(client_key, accept_hdr);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return ws_close_tls_and_fd(&sctx->tls_hooks, tls_sess, sock_fd, rc);
+    goto cleanup;
   }
 
 #if defined(_WIN32)
@@ -1857,6 +1875,17 @@ ws_perform_101_handshake(const struct HttpRequest *req,
   sctx->tls_want = 0;
   *out_fd = sock_fd;
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+#if defined(_WIN32)
+  if (wsa_started) {
+    WSACleanup();
+  }
+#endif
+  if (sock_fd >= 0) {
+    return ws_close_tls_and_fd(&sctx->tls_hooks, tls_sess, sock_fd, rc);
+  }
+  return rc;
 }
 #endif
 
@@ -1879,16 +1908,19 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_async_connect(
   int port = 80;
   int is_tls = 0;
   int sock_fd = -1;
+  int created_ctx = 0;
   unsigned char rem_buf[4096];
   size_t rem_len = 0;
-  struct ws_stream_ctx *sctx;
+  struct ws_stream_ctx *sctx = NULL;
   int init_ev;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t cl_rc;
 
   if (!client || !req || !req->url || !client->loop) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
 
+  created_ctx = (req->ws_ctx == NULL) ? 1 : 0;
   if (!req->ws_ctx) {
     rc = c_abstract_http_ws_init(req, NULL);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
@@ -1907,28 +1939,25 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_async_connect(
     rc = ws_parser_init(&sctx->async_parser, ws_upgraded_on_msg_cb,
                         ws_upgraded_on_err_cb, ws_upgraded_on_close_cb, sctx);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
     sctx->has_async_parser = 1;
   }
 
   rc = ws_parse_connect_url(req->url, &host, &port, &path, &is_tls);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
 
   if (is_tls) {
     const struct HttpRawTlsHooks *resolved_hooks = NULL;
     rc = ws_resolve_tls_hooks(sctx, &resolved_hooks);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(host);
-      free(path);
-      return rc;
+      goto cleanup;
     }
     if (!resolved_hooks) {
-      free(host);
-      free(path);
-      return C_ABSTRACT_HTTP_ERR_NOTSUP;
+      rc = C_ABSTRACT_HTTP_ERR_NOTSUP;
+      goto cleanup;
     }
     sctx->tls_hooks = *resolved_hooks;
   }
@@ -1936,12 +1965,12 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_async_connect(
   rc = ws_perform_101_handshake(req, sctx, &client->config, host, port, path,
                                 is_tls, &sock_fd, rem_buf, &rem_len);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(host);
-    free(path);
-    return rc;
+    goto cleanup;
   }
   free(host);
+  host = NULL;
   free(path);
+  path = NULL;
 
   sctx->loop = client->loop;
   sctx->upgraded_fd = sock_fd;
@@ -1950,11 +1979,12 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_async_connect(
   if (rem_len > 0) {
     rc = ws_parser_feed(&sctx->async_parser, rem_buf, rem_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return ws_fail_upgraded_socket(sctx, rc);
+      goto cleanup;
     }
   }
 
   if (sctx->peer_closed) {
+    sctx->loop = NULL;
     return ws_close_upgraded_socket(sctx);
   }
 
@@ -1965,10 +1995,29 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_async_connect(
   rc = http_loop_add_fd(client->loop, sock_fd, init_ev, ws_upgraded_loop_cb,
                         req);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return ws_fail_upgraded_socket(sctx, rc);
+    goto cleanup;
   }
   sctx->loop_registered = 1;
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:;
+  free(host);
+  free(path);
+  cl_rc = ws_close_upgraded_socket(sctx);
+  if (cl_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    sctx->loop = NULL;
+    rc = cl_rc;
+    goto ws_async_cleanup_ctx;
+  }
+  sctx->loop = NULL;
+ws_async_cleanup_ctx:;
+  if (created_ctx) {
+    c_abstract_http_error_t fr_rc = c_abstract_http_ws_free(req);
+    if (fr_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      return fr_rc;
+    }
+  }
+  return (cl_rc != C_ABSTRACT_HTTP_SUCCESS) ? cl_rc : rc;
 #endif
 }
 
@@ -2020,10 +2069,11 @@ ws_sync_upgraded_socket_loop(struct HttpClient *client, struct HttpRequest *req,
 #else
   struct ModalityEventLoop *sync_loop = NULL;
   struct HttpClient tmp_cli;
-  struct ws_stream_ctx *sctx;
-  c_abstract_http_error_t rc;
-  c_abstract_http_error_t cl_rc;
-  c_abstract_http_error_t lp_rc;
+  struct ws_stream_ctx *sctx = NULL;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t cl_rc = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t lp_rc = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t fr_rc = C_ABSTRACT_HTTP_SUCCESS;
   cah_cppcheck_mut_ptr(exit_flag);
 
   if (!req->url) {
@@ -2046,17 +2096,7 @@ ws_sync_upgraded_socket_loop(struct HttpClient *client, struct HttpRequest *req,
   rc = c_abstract_http_ws_async_connect(&tmp_cli, req, on_msg, on_err, on_close,
                                         user_data);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    lp_rc = http_loop_free(sync_loop);
-    if (lp_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return lp_rc;
-    }
-    if (on_err) {
-      c_abstract_http_error_t err_rc = on_err(rc, user_data);
-      if (err_rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return err_rc;
-      }
-    }
-    return rc;
+    goto notify_sync_connect_err;
   }
 
   sctx = (struct ws_stream_ctx *)req->ws_ctx;
@@ -2077,29 +2117,48 @@ ws_sync_upgraded_socket_loop(struct HttpClient *client, struct HttpRequest *req,
       goto finish_sync_ws;
     }
   }
+  goto finish_sync_ws;
+
+notify_sync_connect_err:;
+  if (on_err) {
+    c_abstract_http_error_t saved_err = rc;
+    rc = on_err(saved_err, user_data);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto finish_sync_ws;
+    }
+    rc = saved_err;
+  }
 
 finish_sync_ws:;
-  cl_rc = ws_close_upgraded_socket(sctx);
-  if (cl_rc != C_ABSTRACT_HTTP_SUCCESS) {
+  sctx = (struct ws_stream_ctx *)req->ws_ctx;
+  if (sctx) {
+    cl_rc = ws_close_upgraded_socket(sctx);
+    if (cl_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      sctx->loop = NULL;
+      goto finish_sync_loop_free;
+    }
     sctx->loop = NULL;
-    lp_rc = http_loop_free(sync_loop);
-    if (lp_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return lp_rc;
-    }
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
-    }
-    return cl_rc;
   }
-  sctx->loop = NULL;
+finish_sync_loop_free:;
   lp_rc = http_loop_free(sync_loop);
+  if (lp_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto finish_sync_ws_ctx_free;
+  }
+finish_sync_ws_ctx_free:;
+  fr_rc = c_abstract_http_ws_free(req);
+  if (fr_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return fr_rc;
+  }
   if (lp_rc != C_ABSTRACT_HTTP_SUCCESS) {
     return lp_rc;
   }
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     return rc;
   }
-  return c_abstract_http_ws_free(req);
+  if (cl_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return cl_rc;
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
 #endif
 }
 
@@ -2163,9 +2222,13 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_send(
   struct ws_stream_ctx *sctx;
   unsigned char header[10];
   size_t header_len = 0;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   unsigned char mask_key[4] = {0, 0, 0, 0};
   unsigned char *masked_payload = NULL;
+  int locked = 0;
+#if !defined(__MSDOS__) && !defined(__DOS__) && !defined(DOS)
+  int need_wakeup = 0;
+#endif
 
   if (!req || !req->ws_ctx)
     return C_ABSTRACT_HTTP_ERR_INVAL;
@@ -2175,77 +2238,63 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_send(
   /* Standard requires client-to-server frames to be masked */
   rc = ws_generate_mask_key(mask_key);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
 
   if (len > 0) {
     masked_payload = (unsigned char *)malloc(len);
-    if (!masked_payload)
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
+    if (!masked_payload) {
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
+    }
     memcpy(masked_payload, payload, len);
     rc = ws_apply_mask(masked_payload, len, mask_key);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(masked_payload);
-      return rc;
+      goto cleanup;
     }
   }
 
   if (len <= 125) {
     rc = ws_pack_header_small(header, 1, opcode, 1, len, &header_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(masked_payload);
-      return rc;
+      goto cleanup;
     }
   } else if ((unsigned long)len <= 65535UL) {
     rc = ws_pack_header_medium(header, 1, opcode, 1, len, &header_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(masked_payload);
-      return rc;
+      goto cleanup;
     }
   } else {
     rc = ws_pack_header_large(header, 1, opcode, 1, len, &header_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(masked_payload);
-      return rc;
+      goto cleanup;
     }
   }
 
   rc = abstract_http_mutex_lock(sctx->mutex);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(masked_payload);
-    return rc;
+    goto cleanup;
   }
+  locked = 1;
+
   if (sctx->close_requested) {
-    rc = abstract_http_mutex_unlock(sctx->mutex);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(masked_payload);
-      return rc;
-    }
-    free(masked_payload);
-    return C_ABSTRACT_HTTP_ERR_INVAL;
-    /* Cannot send after close */
+    rc = C_ABSTRACT_HTTP_ERR_INVAL;
+    goto cleanup;
   }
 
   /* Expand queue if necessary */
   if (sctx->queue_len + header_len + 4 + len > sctx->queue_cap) {
     size_t new_cap = sctx->queue_cap == 0 ? 4096 : sctx->queue_cap * 2;
+    unsigned char *new_queue;
     while (new_cap < sctx->queue_len + header_len + 4 + len)
       new_cap *= 2;
-    {
-      unsigned char *new_queue = (unsigned char *)realloc(sctx->queue, new_cap);
-      if (!new_queue) {
-        rc = abstract_http_mutex_unlock(sctx->mutex);
-        if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-          free(masked_payload);
-          return rc;
-        }
-        free(masked_payload);
-
-        return C_ABSTRACT_HTTP_ERR_NOMEM;
-      }
-      sctx->queue = new_queue;
-      sctx->queue_cap = new_cap;
+    new_queue = (unsigned char *)realloc(sctx->queue, new_cap);
+    if (!new_queue) {
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
     }
+    sctx->queue = new_queue;
+    sctx->queue_cap = new_cap;
   }
 
   memcpy(sctx->queue + sctx->queue_len, header, header_len);
@@ -2261,50 +2310,36 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_send(
 
 #if !defined(__MSDOS__) && !defined(__DOS__) && !defined(DOS)
   if (sctx->has_upgraded_fd) {
-    int need_wakeup = 0;
     rc = ws_flush_upgraded_queue_locked(sctx);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      c_abstract_http_error_t u_rc = abstract_http_mutex_unlock(sctx->mutex);
-      if (u_rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(masked_payload);
-        return u_rc;
-      }
-      free(masked_payload);
-      return rc;
+      goto cleanup;
     }
     need_wakeup = (sctx->queue_len > 0 && sctx->loop != NULL) ? 1 : 0;
-    rc = abstract_http_mutex_unlock(sctx->mutex);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(masked_payload);
-      return rc;
-    }
-    free(masked_payload);
-    if (need_wakeup) {
-      return http_loop_wakeup(sctx->loop);
-    }
-    return C_ABSTRACT_HTTP_SUCCESS;
+    goto cleanup;
   }
 #endif
 
   rc = abstract_http_cond_signal(sctx->cond);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+cleanup:
+  if (locked) {
     c_abstract_http_error_t u_rc = abstract_http_mutex_unlock(sctx->mutex);
     if (u_rc != C_ABSTRACT_HTTP_SUCCESS) {
       LOG_DEBUG("c_abstract_http_ws_send: unlock error %d", (int)u_rc);
       free(masked_payload);
       return u_rc;
     }
-    free(masked_payload);
-    return rc;
   }
-  rc = abstract_http_mutex_unlock(sctx->mutex);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(masked_payload);
-    return rc;
-  }
-
   free(masked_payload);
-  return C_ABSTRACT_HTTP_SUCCESS;
+#if !defined(__MSDOS__) && !defined(__DOS__) && !defined(DOS)
+  if (rc == C_ABSTRACT_HTTP_SUCCESS && need_wakeup) {
+    return http_loop_wakeup(sctx->loop);
+  }
+#endif
+  return rc;
 }
 
 /* Send a WebSocket close frame and close the stream */
@@ -2313,6 +2348,7 @@ c_abstract_http_ws_close(struct HttpRequest *req, int status_code) {
   struct ws_stream_ctx *sctx;
   unsigned char payload[2];
   uint16_t net_status = math_ws_htons((uint16_t)status_code);
+  int should_close = 0;
   c_abstract_http_error_t rc;
   if (!req || !req->ws_ctx)
     return C_ABSTRACT_HTTP_ERR_INVAL;
@@ -2330,6 +2366,7 @@ c_abstract_http_ws_close(struct HttpRequest *req, int status_code) {
     return rc;
   }
   sctx->close_requested = 1;
+  should_close = (sctx->has_upgraded_fd && sctx->queue_len == 0) ? 1 : 0;
   rc = abstract_http_cond_signal(sctx->cond);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     c_abstract_http_error_t u_rc = abstract_http_mutex_unlock(sctx->mutex);
@@ -2344,7 +2381,7 @@ c_abstract_http_ws_close(struct HttpRequest *req, int status_code) {
     return rc;
   }
 
-  if (sctx->has_upgraded_fd && sctx->queue_len == 0) {
+  if (should_close) {
     return ws_close_upgraded_socket(sctx);
   }
 
@@ -2386,13 +2423,17 @@ NO_DISCARD c_abstract_http_error_t
 c_abstract_http_ws_free(struct HttpRequest *req) {
   if (req) {
     if (req->ws_ctx) {
-      {
-        c_abstract_http_error_t rch =
-            ws_stream_ctx_free((struct ws_stream_ctx *)req->ws_ctx);
-        if (rch != C_ABSTRACT_HTTP_SUCCESS)
-          return rch;
-      }
+      struct ws_stream_ctx *sctx = (struct ws_stream_ctx *)req->ws_ctx;
+      c_abstract_http_error_t rch;
       req->ws_ctx = NULL;
+      if (req->read_chunk == ws_read_chunk_cb &&
+          req->read_chunk_user_data == sctx) {
+        req->read_chunk = NULL;
+        req->read_chunk_user_data = NULL;
+      }
+      rch = ws_stream_ctx_free(sctx);
+      if (rch != C_ABSTRACT_HTTP_SUCCESS)
+        return rch;
       return C_ABSTRACT_HTTP_SUCCESS;
     } else {
       return ws_stream_ctx_free(NULL);

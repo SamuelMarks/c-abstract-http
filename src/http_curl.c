@@ -269,6 +269,18 @@ static CURLMcode mock_curl_multi_add_handle(CURLM *multi, CURL *handle) {
   mock_curl_multi_add_handle(multi, handle)
 #endif
 
+#undef ABSTRACT_HTTP_CURL_SLIST_APPEND
+/**
+ * @brief Fault-injectable curl_slist_append wrapper.
+ * @param list Existing slist head.
+ * @param str Header string to append.
+ * @return Updated slist head or NULL on failure.
+ */
+#define ABSTRACT_HTTP_CURL_SLIST_APPEND(list, str)                             \
+  (g_mock_curl_setopt_fail && g_mock_curl_setopt_count-- == 0                  \
+       ? NULL                                                                  \
+       : (curl_slist_append)(list, str))
+
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
 /** @brief Mock cookie list injected into CURLINFO_COOKIELIST queries */
 extern struct curl_slist *g_mock_curl_cookies;
@@ -286,7 +298,14 @@ static CURLcode mock_curl_easy_getinfo(CURL *curl, CURLINFO info, void *param) {
       struct curl_slist *copy = NULL;
       struct curl_slist *each = g_mock_curl_cookies;
       while (each) {
-        copy = curl_slist_append(copy, each->data);
+        struct curl_slist *next =
+            ABSTRACT_HTTP_CURL_SLIST_APPEND(copy, each->data);
+        if (!next) {
+          curl_slist_free_all(copy);
+          copy = NULL;
+          break;
+        }
+        copy = next;
         each = each->next;
       }
       memcpy(param, &copy, sizeof(struct curl_slist *));
@@ -314,18 +333,6 @@ static CURLcode mock_curl_easy_getinfo(CURL *curl, CURLINFO info, void *param) {
   curl_easy_getinfo(curl, info, param)
 #endif
 
-#undef ABSTRACT_HTTP_CURL_SLIST_APPEND
-/**
- * @brief Fault-injectable curl_slist_append wrapper.
- * @param list Existing slist head.
- * @param str Header string to append.
- * @return Updated slist head or NULL on failure.
- */
-#define ABSTRACT_HTTP_CURL_SLIST_APPEND(list, str)                             \
-  (g_mock_curl_setopt_fail && g_mock_curl_setopt_count-- == 0                  \
-       ? NULL                                                                  \
-       : (curl_slist_append)(list, str))
-
 #undef curl_easy_duphandle
 /**
  * @brief Fault-injectable curl_easy_duphandle wrapper.
@@ -339,6 +346,8 @@ static CURLcode mock_curl_easy_getinfo(CURL *curl, CURLINFO info, void *param) {
 
 #endif
 
+struct CurlMultiTask;
+
 /** @brief Internal struct HttpTransportContext */
 struct HttpTransportContext {
   /** @brief curl (variable) of struct HttpTransportContext */
@@ -351,6 +360,8 @@ struct HttpTransportContext {
   struct ModalityEventLoop *loop;
   /** @brief timer_id (variable) of struct HttpTransportContext */
   int timer_id;
+  /** @brief Singly-linked list head of active multi transfer tasks */
+  struct CurlMultiTask *active_tasks;
 };
 
 /** @brief Internal struct CurlWriteContext */
@@ -557,6 +568,115 @@ NO_DISCARD c_abstract_http_error_t http_curl_global_cleanup(void) {
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
+/** @brief Internal struct CurlMultiTask */
+struct CurlMultiTask {
+  /** @brief easy (variable) of struct CurlMultiTask */
+  CURL *easy;
+  /** @brief headers (variable) of struct CurlMultiTask */
+  struct curl_slist *headers;
+  /** @brief write_ctx (variable) of struct CurlMultiTask */
+  struct CurlWriteContext write_ctx;
+  /** @brief future (variable) of struct CurlMultiTask */
+  struct HttpFuture *future;
+  /** @brief ctx (variable) of struct CurlMultiTask */
+  struct HttpTransportContext *ctx;
+  /** @brief req (variable) of struct CurlMultiTask */
+  const struct HttpRequest *req;
+  /** @brief Next active multi task on `ctx->active_tasks` */
+  struct CurlMultiTask *next;
+};
+
+/**
+ * @brief Unlink an active multi transfer task from `ctx->active_tasks`.
+ * @param ctx Owning transport context.
+ * @param task Multi transfer task to unlink.
+ * @return C_ABSTRACT_HTTP_SUCCESS on success, or C_ABSTRACT_HTTP_ERR_INVAL if
+ * @p task is NULL or not registered on @p ctx.
+ */
+NO_DISCARD static c_abstract_http_error_t
+curl_unlink_multi_task(struct HttpTransportContext *ctx,
+                       struct CurlMultiTask *task) {
+  struct CurlMultiTask **pp;
+  if (!task) {
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  pp = &ctx->active_tasks;
+  while (*pp && *pp != task) {
+    pp = &(*pp)->next;
+  }
+  if (*pp != task) {
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  *pp = task->next;
+  task->next = NULL;
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
+/**
+ * @brief Remove a registered multi task from `ctx->multi` and release all
+ * owned resources in strict teardown order.
+ * @param ctx Owning transport context.
+ * @param task Registered multi transfer task (`task->easy` attached to
+ * `ctx->multi`).
+ */
+static void curl_destroy_added_multi_task(struct HttpTransportContext *ctx,
+                                          struct CurlMultiTask *task) {
+  ABSTRACT_HTTP_CURL_MULTI_REMOVE_HANDLE(ctx->multi, task->easy);
+  curl_easy_setopt(task->easy, CURLOPT_HTTPHEADER, NULL);
+  curl_easy_setopt(task->easy, CURLOPT_WRITEDATA, NULL);
+  curl_easy_setopt(task->easy, CURLOPT_READDATA, NULL);
+  curl_easy_setopt(task->easy, CURLOPT_PRIVATE, NULL);
+  curl_slist_free_all(task->headers);
+  task->headers = NULL;
+  free(task->write_ctx.chunk.memory);
+  task->write_ctx.chunk.memory = NULL;
+  curl_easy_cleanup(task->easy);
+  task->easy = NULL;
+  free(task);
+}
+
+/**
+ * @brief Release a partially constructed multi task that has not yet been
+ * added to `ctx->multi`.
+ * @param task Partially initialized multi transfer task.
+ */
+static void curl_destroy_pending_multi_task(struct CurlMultiTask *task) {
+  if (task->easy) {
+    curl_easy_setopt(task->easy, CURLOPT_HTTPHEADER, NULL);
+    curl_easy_setopt(task->easy, CURLOPT_WRITEDATA, NULL);
+    curl_easy_setopt(task->easy, CURLOPT_READDATA, NULL);
+    curl_easy_setopt(task->easy, CURLOPT_PRIVATE, NULL);
+  }
+  curl_slist_free_all(task->headers);
+  task->headers = NULL;
+  free(task->write_ctx.chunk.memory);
+  task->write_ctx.chunk.memory = NULL;
+  if (task->easy) {
+    curl_easy_cleanup(task->easy);
+    task->easy = NULL;
+  }
+  free(task);
+}
+
+/**
+ * @brief Cancel any active multi timeout timer registered on `ctx->loop`.
+ * @param ctx Transport context.
+ * @return C_ABSTRACT_HTTP_SUCCESS or event-loop cancellation error.
+ */
+NO_DISCARD static c_abstract_http_error_t
+curl_cancel_multi_timer(struct HttpTransportContext *ctx) {
+  if (ctx->loop && ctx->timer_id > 0) {
+    int tid = ctx->timer_id;
+    c_abstract_http_error_t trc;
+    ctx->timer_id = 0;
+    trc = http_loop_cancel_timer(ctx->loop, tid);
+    if (trc != C_ABSTRACT_HTTP_SUCCESS && trc != C_ABSTRACT_HTTP_ERR_INVAL) {
+      return trc;
+    }
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
 /** @brief Initialize a libcurl transport context */
 NO_DISCARD c_abstract_http_error_t
 http_curl_context_init(struct HttpTransportContext **const ctx) {
@@ -578,6 +698,7 @@ http_curl_context_init(struct HttpTransportContext **const ctx) {
   (*ctx)->loop = NULL;
   (*ctx)->timer_id = 0;
   (*ctx)->cookie_jar = NULL;
+  (*ctx)->active_tasks = NULL;
 
   if (!(*ctx)->curl || !(*ctx)->multi) {
     LOG_DEBUG("http_curl_context_init: Error curl init failed");
@@ -596,14 +717,27 @@ http_curl_context_init(struct HttpTransportContext **const ctx) {
 /** @brief Free a libcurl transport context */
 NO_DISCARD c_abstract_http_error_t
 http_curl_context_free(struct HttpTransportContext *const ctx) {
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   LOG_DEBUG("http_curl_context_free: Entering");
   if (ctx) {
+    curl_multi_setopt(ctx->multi, CURLMOPT_TIMERFUNCTION, NULL);
+    while (ctx->active_tasks) {
+      struct CurlMultiTask *task = ctx->active_tasks;
+      ctx->active_tasks = task->next;
+      task->next = NULL;
+      curl_destroy_added_multi_task(ctx, task);
+    }
+    rc = curl_cancel_multi_timer(ctx);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto curl_ctx_free_handles;
+    }
+  curl_ctx_free_handles:
     curl_easy_cleanup(ctx->curl);
     ABSTRACT_HTTP_CURL_MULTI_CLEANUP(ctx->multi);
     free(ctx);
   }
   LOG_DEBUG("http_curl_context_free: Exiting");
-  return C_ABSTRACT_HTTP_SUCCESS;
+  return rc;
 }
 
 /** @brief Apply HTTP configuration to a libcurl transport context */
@@ -848,16 +982,21 @@ ABSTRACT_HTTP_SETUP_CURL_REQUEST(CURL *curl, const struct HttpRequest *req,
   struct curl_slist *new_list;
 
   LOG_DEBUG("ABSTRACT_HTTP_SETUP_CURL_REQUEST: Entering");
+  *out_headers = NULL;
+  write_ctx->chunk.memory = NULL;
+  write_ctx->chunk.size = 0;
+
   if (req->parts.count > 0 && (!payload || !req->parts.parts)) {
     LOG_DEBUG("ABSTRACT_HTTP_SETUP_CURL_REQUEST: Error EINVAL");
-    return C_ABSTRACT_HTTP_ERR_INVAL;
+    rc = C_ABSTRACT_HTTP_ERR_INVAL;
+    goto cleanup;
   }
 
   write_ctx->chunk.memory = (char *)malloc(1);
-  write_ctx->chunk.size = 0;
   if (!write_ctx->chunk.memory) {
     LOG_DEBUG("ABSTRACT_HTTP_SETUP_CURL_REQUEST: Error ENOMEM");
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
   write_ctx->chunk.memory[0] = '\0';
   write_ctx->req = req;
@@ -962,40 +1101,46 @@ ABSTRACT_HTTP_SETUP_CURL_REQUEST(CURL *curl, const struct HttpRequest *req,
     if (rc_h != C_ABSTRACT_HTTP_SUCCESS) {
       LOG_DEBUG("ABSTRACT_HTTP_SETUP_CURL_REQUEST: Error ENOMEM in "
                 "ABSTRACT_HTTP_FORMAT_HEADER");
-      curl_slist_free_all(*out_headers);
-      *out_headers = NULL;
       rc = C_ABSTRACT_HTTP_ERR_NOMEM;
-      break;
+      goto cleanup;
     }
     new_list = ABSTRACT_HTTP_CURL_SLIST_APPEND(*out_headers, h_str);
     free(h_str);
     if (!new_list) {
       LOG_DEBUG("ABSTRACT_HTTP_SETUP_CURL_REQUEST: Error ENOMEM in "
                 "ABSTRACT_HTTP_CURL_SLIST_APPEND");
-      curl_slist_free_all(*out_headers);
-      *out_headers = NULL;
       rc = C_ABSTRACT_HTTP_ERR_NOMEM;
-      break;
+      goto cleanup;
     }
     *out_headers = new_list;
-  }
-
-  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    LOG_DEBUG("ABSTRACT_HTTP_SETUP_CURL_REQUEST: Error %d", rc);
-    return rc;
   }
 
   curl_easy_setopt(curl, CURLOPT_HTTPHEADER, *out_headers);
 
   if (ABSTRACT_HTTP_CURL_EASY_SETOPT(curl, CURLOPT_WRITEFUNCTION,
-                                     math_write_memory_callback) != CURLE_OK)
-    return C_ABSTRACT_HTTP_ERR_IO;
+                                     math_write_memory_callback) != CURLE_OK) {
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
   if (ABSTRACT_HTTP_CURL_EASY_SETOPT(curl, CURLOPT_WRITEDATA,
-                                     (void *)write_ctx) != CURLE_OK)
-    return C_ABSTRACT_HTTP_ERR_IO;
+                                     (void *)write_ctx) != CURLE_OK) {
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
 
   LOG_DEBUG("ABSTRACT_HTTP_SETUP_CURL_REQUEST: Success");
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, NULL);
+  curl_easy_setopt(curl, CURLOPT_READDATA, NULL);
+  curl_slist_free_all(*out_headers);
+  *out_headers = NULL;
+  free(write_ctx->chunk.memory);
+  write_ctx->chunk.memory = NULL;
+  LOG_DEBUG("ABSTRACT_HTTP_SETUP_CURL_REQUEST: Error %d", rc);
+  return rc;
 }
 
 /**
@@ -1018,6 +1163,7 @@ NO_DISCARD static c_abstract_http_error_t ABSTRACT_HTTP_FINISH_CURL_REQUEST(
   struct HttpResponse *new_res = NULL;
 
   LOG_DEBUG("ABSTRACT_HTTP_FINISH_CURL_REQUEST: Entering");
+  *out_res = NULL;
 
   if (res_code != CURLE_OK) {
     if (write_ctx->user_aborted != 0) {
@@ -1097,14 +1243,20 @@ NO_DISCARD static c_abstract_http_error_t ABSTRACT_HTTP_FINISH_CURL_REQUEST(
   *out_res = new_res;
 
 cleanup:
+  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, NULL);
+  curl_easy_setopt(curl, CURLOPT_READDATA, NULL);
   curl_slist_free_all(headers);
   free(write_ctx->chunk.memory);
+  write_ctx->chunk.memory = NULL;
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     if (new_res) {
       c_abstract_http_error_t rch = http_response_free(new_res);
-      free(new_res);
-      if (rch != C_ABSTRACT_HTTP_SUCCESS)
+      if (rch != C_ABSTRACT_HTTP_SUCCESS) {
+        free(new_res);
         return rch;
+      }
+      free(new_res);
     }
   }
 
@@ -1131,14 +1283,13 @@ http_curl_send(struct HttpTransportContext *ctx, const struct HttpRequest *req,
     LOG_DEBUG("http_curl_send: Error EINVAL");
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
+  *res = NULL;
 
   rc = ABSTRACT_HTTP_SETUP_CURL_REQUEST(ctx->curl, req, &write_ctx, &headers);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     LOG_DEBUG(
         "http_curl_send: Error ABSTRACT_HTTP_SETUP_CURL_REQUEST failed with %d",
         rc);
-    free(write_ctx.chunk.memory);
-    curl_slist_free_all(headers);
     return rc;
   }
 
@@ -1153,22 +1304,6 @@ http_curl_send(struct HttpTransportContext *ctx, const struct HttpRequest *req,
   LOG_DEBUG("http_curl_send: Success");
   return rc;
 }
-/** @brief Internal struct CurlMultiTask */
-struct CurlMultiTask {
-  /** @brief easy (variable) of struct CurlMultiTask */
-  CURL *easy;
-  /** @brief headers (variable) of struct CurlMultiTask */
-  struct curl_slist *headers;
-  /** @brief write_ctx (variable) of struct CurlMultiTask */
-  struct CurlWriteContext write_ctx;
-  /** @brief future (variable) of struct CurlMultiTask */
-  struct HttpFuture *future;
-  /** @brief ctx (variable) of struct CurlMultiTask */
-  struct HttpTransportContext *ctx;
-  /** @brief req (variable) of struct CurlMultiTask */
-  const struct HttpRequest *req;
-};
-
 /**
  * @brief Drain completed transfers from the libcurl multi handle into futures.
  * @param ctx Transport context owning the multi handle.
@@ -1187,20 +1322,32 @@ ABSTRACT_HTTP_CHECK_MULTI_INFO(struct HttpTransportContext *ctx) {
     CURL *easy = msg->easy_handle;
     CURLcode res_code = msg->data.result;
     struct CurlMultiTask *task = NULL;
+    struct HttpResponse *res = NULL;
+    c_abstract_http_error_t rc_f = C_ABSTRACT_HTTP_SUCCESS;
 
     ABSTRACT_HTTP_CURL_EASY_GETINFO(easy, CURLINFO_PRIVATE, &task);
-    {
-      struct HttpResponse *res = NULL;
-      int rc = ABSTRACT_HTTP_FINISH_CURL_REQUEST(task->ctx, easy, task->req,
-                                                 &task->write_ctx,
-                                                 task->headers, res_code, &res);
-      task->future->response = res;
-      task->future->error_code = rc;
-      task->future->is_ready = 1;
-      free(task);
+    rc_f = curl_unlink_multi_task(ctx, task);
+    if (rc_f != C_ABSTRACT_HTTP_SUCCESS) {
+      ABSTRACT_HTTP_CURL_MULTI_REMOVE_HANDLE(ctx->multi, easy);
+      curl_easy_setopt(easy, CURLOPT_PRIVATE, NULL);
+      curl_easy_cleanup(easy);
+      return rc_f;
     }
     ABSTRACT_HTTP_CURL_MULTI_REMOVE_HANDLE(ctx->multi, easy);
+    curl_easy_setopt(easy, CURLOPT_PRIVATE, NULL);
+    rc_f = ABSTRACT_HTTP_FINISH_CURL_REQUEST(task->ctx, easy, task->req,
+                                             &task->write_ctx, task->headers,
+                                             res_code, &res);
+    if (rc_f != C_ABSTRACT_HTTP_SUCCESS) {
+      goto curl_settle_multi_future;
+    }
+  curl_settle_multi_future:
+    task->headers = NULL;
+    task->future->response = res;
+    task->future->error_code = (int)rc_f;
+    task->future->is_ready = 1;
     curl_easy_cleanup(easy);
+    free(task);
   }
   return C_ABSTRACT_HTTP_SUCCESS;
 }
@@ -1218,7 +1365,9 @@ multi_timer_cb(struct ModalityEventLoop *loop, int timer_id, void *user_data) {
   int running_handles;
   c_abstract_http_error_t rc;
   (void)loop;
-  (void)timer_id;
+  if (ctx->timer_id == timer_id) {
+    ctx->timer_id = 0;
+  }
   ABSTRACT_HTTP_CURL_MULTI_SOCKET_ACTION(ctx->multi, CURL_SOCKET_TIMEOUT, 0,
                                          &running_handles);
   rc = ABSTRACT_HTTP_CHECK_MULTI_INFO(ctx);
@@ -1472,6 +1621,16 @@ NO_DISCARD c_abstract_http_error_t abstract_http_test_set_loop(
     struct HttpTransportContext *ctx, struct ModalityEventLoop *loop);
 
 /**
+ * @brief Inject an orphan easy transfer into `ctx->multi` for unlink guard
+ * verification.
+ * @param ctx Context pointer.
+ * @param with_dummy_private Non-zero to attach an unlisted private pointer.
+ * @return C_ABSTRACT_HTTP_SUCCESS on success, error code on failure.
+ */
+NO_DISCARD c_abstract_http_error_t abstract_http_test_inject_orphan_multi(
+    struct HttpTransportContext *ctx, int with_dummy_private);
+
+/**
  * @brief Invoke multi_timer_function for unit test verification.
  * @param ctx Context pointer.
  * @param timeout_ms Timeout in milliseconds.
@@ -1532,6 +1691,34 @@ NO_DISCARD c_abstract_http_error_t abstract_http_test_set_loop(
   ctx->loop = loop;
   return C_ABSTRACT_HTTP_SUCCESS;
 }
+
+/**
+ * @brief Inject an orphan easy transfer into `ctx->multi` for unlink guard
+ * verification.
+ * @param ctx Context pointer.
+ * @param with_dummy_private Non-zero to attach an unlisted private pointer.
+ * @return C_ABSTRACT_HTTP_SUCCESS on success, error code on failure.
+ */
+NO_DISCARD c_abstract_http_error_t abstract_http_test_inject_orphan_multi(
+    struct HttpTransportContext *ctx, int with_dummy_private) {
+  static struct CurlMultiTask dummy_unlisted_task;
+  CURL *easy;
+  if (!ctx) {
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  easy = curl_easy_duphandle(ctx->curl);
+  if (!easy) {
+    return C_ABSTRACT_HTTP_ERR_NOMEM;
+  }
+  curl_easy_setopt(easy, CURLOPT_URL, "badprotocol://localhost/");
+  curl_easy_setopt(easy, CURLOPT_PRIVATE,
+                   with_dummy_private ? (void *)&dummy_unlisted_task : NULL);
+  if (ABSTRACT_HTTP_CURL_MULTI_ADD_HANDLE(ctx->multi, easy) != CURLM_OK) {
+    curl_easy_cleanup(easy);
+    return C_ABSTRACT_HTTP_ERR_IO;
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
 #endif
 
 /** @brief Dispatch multiple HTTP requests asynchronously via libcurl multi */
@@ -1539,10 +1726,14 @@ NO_DISCARD c_abstract_http_error_t http_curl_send_multi(
     struct HttpTransportContext *ctx, struct ModalityEventLoop *loop,
     const struct HttpMultiRequest *multi, struct HttpFuture **futures) {
   c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
-  size_t i;
+  c_abstract_http_error_t trc = C_ABSTRACT_HTTP_SUCCESS;
+  struct CurlMultiTask *cur_task = NULL;
+  size_t added_count = 0;
+  size_t i = 0;
 
   LOG_DEBUG("http_curl_send_multi: Entering");
-  if (!ctx || !ctx->multi || !loop || !multi || !futures) {
+  if (!ctx || !ctx->multi || !loop || !multi || !futures ||
+      (multi->count > 0 && !multi->requests)) {
     LOG_DEBUG("http_curl_send_multi: Error EINVAL");
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
@@ -1575,82 +1766,86 @@ NO_DISCARD c_abstract_http_error_t http_curl_send_multi(
   }
 
   for (i = 0; i < multi->count; ++i) {
-    struct CurlMultiTask *task;
+    if (!multi->requests[i] || !futures[i]) {
+      LOG_DEBUG("http_curl_send_multi: Error EINVAL (null slot)");
+      rc = C_ABSTRACT_HTTP_ERR_INVAL;
+      goto cleanup;
+    }
 
-    task = (struct CurlMultiTask *)calloc(1, sizeof(struct CurlMultiTask));
-    if (!task) {
+    cur_task = (struct CurlMultiTask *)calloc(1, sizeof(struct CurlMultiTask));
+    if (!cur_task) {
       LOG_DEBUG("http_curl_send_multi: Error ENOMEM (task)");
       rc = C_ABSTRACT_HTTP_ERR_NOMEM;
-      break;
+      goto cleanup;
     }
 
-    task->easy = curl_easy_duphandle(ctx->curl);
-    if (!task->easy) {
+    cur_task->easy = curl_easy_duphandle(ctx->curl);
+    if (!cur_task->easy) {
       LOG_DEBUG("http_curl_send_multi: Error ENOMEM (easy_duphandle)");
-      free(task);
       rc = C_ABSTRACT_HTTP_ERR_NOMEM;
-      break;
+      goto cleanup;
     }
 
-    task->ctx = ctx;
-    task->req = multi->requests[i];
-    task->future = futures[i];
-    futures[i]->internal_state = task;
+    cur_task->ctx = ctx;
+    cur_task->req = multi->requests[i];
+    cur_task->future = futures[i];
 
-    rc = ABSTRACT_HTTP_SETUP_CURL_REQUEST(task->easy, task->req,
-                                          &task->write_ctx, &task->headers);
+    rc = ABSTRACT_HTTP_SETUP_CURL_REQUEST(cur_task->easy, cur_task->req,
+                                          &cur_task->write_ctx,
+                                          &cur_task->headers);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       LOG_DEBUG("http_curl_send_multi: Error ABSTRACT_HTTP_SETUP_CURL_REQUEST "
                 "failed %d",
                 rc);
-      curl_slist_free_all(task->headers);
-      free(task->write_ctx.chunk.memory);
-      curl_easy_cleanup(task->easy);
-      free(task);
-      futures[i]->internal_state = NULL;
-      break;
+      goto cleanup;
     }
 
-    if (ABSTRACT_HTTP_CURL_EASY_SETOPT(task->easy, CURLOPT_PRIVATE, task) !=
-        CURLE_OK) {
-      curl_slist_free_all(task->headers);
-      free(task->write_ctx.chunk.memory);
-      curl_easy_cleanup(task->easy);
-      free(task);
-      futures[i]->internal_state = NULL;
+    if (ABSTRACT_HTTP_CURL_EASY_SETOPT(cur_task->easy, CURLOPT_PRIVATE,
+                                       cur_task) != CURLE_OK) {
       rc = C_ABSTRACT_HTTP_ERR_IO;
-      break;
+      goto cleanup;
     }
-    if (ABSTRACT_HTTP_CURL_MULTI_ADD_HANDLE(ctx->multi, task->easy) !=
+    if (ABSTRACT_HTTP_CURL_MULTI_ADD_HANDLE(ctx->multi, cur_task->easy) !=
         CURLM_OK) {
-
       LOG_DEBUG("http_curl_send_multi: Error "
                 "ABSTRACT_HTTP_CURL_MULTI_ADD_HANDLE failed");
-      curl_slist_free_all(task->headers);
-      free(task->write_ctx.chunk.memory);
-      curl_easy_cleanup(task->easy);
-      free(task);
-      futures[i]->internal_state = NULL;
       rc = C_ABSTRACT_HTTP_ERR_IO;
-      break;
+      goto cleanup;
     }
-  }
 
-  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    /* Cleanup any tasks successfully added before the failure */
-    size_t j;
-    for (j = 0; j < i; ++j) {
-      struct CurlMultiTask *task =
-          (struct CurlMultiTask *)futures[j]->internal_state;
-      curl_slist_free_all(task->headers);
-      free(task->write_ctx.chunk.memory);
-      ABSTRACT_HTTP_CURL_MULTI_REMOVE_HANDLE(ctx->multi, task->easy);
-      curl_easy_cleanup(task->easy);
-      free(task);
-    }
-    return rc;
+    cur_task->next = ctx->active_tasks;
+    ctx->active_tasks = cur_task;
+    cur_task = NULL;
+    added_count++;
   }
 
   LOG_DEBUG("http_curl_send_multi: Success");
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  if (cur_task) {
+    curl_destroy_pending_multi_task(cur_task);
+    cur_task = NULL;
+  }
+  if (!ctx->active_tasks || added_count == 0) {
+    goto curl_multi_cancel_timer;
+  }
+  curl_multi_setopt(ctx->multi, CURLMOPT_TIMERFUNCTION, NULL);
+  while (added_count > 0 && ctx->active_tasks) {
+    struct CurlMultiTask *task = ctx->active_tasks;
+    ctx->active_tasks = task->next;
+    task->next = NULL;
+    curl_destroy_added_multi_task(ctx, task);
+    added_count--;
+  }
+  curl_multi_setopt(ctx->multi, CURLMOPT_TIMERFUNCTION, multi_timer_function);
+curl_multi_cancel_timer:;
+  if (!ctx->active_tasks) {
+    trc = curl_cancel_multi_timer(ctx);
+    if (trc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto curl_multi_rollback_done;
+    }
+  }
+curl_multi_rollback_done:;
+  return (rc != C_ABSTRACT_HTTP_SUCCESS) ? rc : trc;
 }

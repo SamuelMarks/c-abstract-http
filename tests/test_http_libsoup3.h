@@ -168,6 +168,18 @@ TEST test_libsoup3_context_lifecycle(void) {
   g_mock_libsoup3_session_new_fail = 1;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_libsoup3_context_init(&ctx));
   g_mock_libsoup3_session_new_fail = 0;
+#if !defined(C_ABSTRACT_HTTP_HAVE_REAL_LIBSOUP3)
+  {
+    struct HttpTransportContext *c_null_sess = NULL;
+    void *saved_sess;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_libsoup3_context_init(&c_null_sess));
+    saved_sess = *(void **)c_null_sess;
+    *(void **)c_null_sess = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_libsoup3_context_free(c_null_sess));
+    free(saved_sess);
+  }
+#endif
 #endif
 
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_libsoup3_global_cleanup());
@@ -248,6 +260,9 @@ TEST test_libsoup3_config_application(void) {
 
     cfg.proxy_url = (char *)"proxy";
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, http_libsoup3_config_apply(ctx, &cfg));
+    g_mock_libsoup3_uri_parse_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, http_libsoup3_config_apply(ctx, &cfg));
+    g_mock_libsoup3_uri_parse_fail = 0;
     cfg.proxy_url = NULL;
 
     cfg.proxy_username = (char *)"user";
@@ -543,6 +558,8 @@ TEST test_libsoup3_send_faults(void) {
   /* msg new fail */
   g_mock_libsoup3_msg_new_fail = 1;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_libsoup3_send(ctx, &req, &res));
+  g_mock_libsoup3_msg_new_fail = 3;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, http_libsoup3_send(ctx, &req, &res));
   g_mock_libsoup3_msg_new_fail = 0;
 
   /* send fail: connection refused */
@@ -726,6 +743,37 @@ TEST test_libsoup3_send_multi_and_proxy_tls(void) {
   if (f1.response) {
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(f1.response));
     free(f1.response);
+  }
+
+  /* Invalid multi->requests, NULL request entry, and NULL future entry */
+  {
+    struct HttpMultiRequest bad_multi;
+    struct HttpRequest *null_reqs[2];
+    struct HttpFuture *bad_futs[2];
+
+    r2.method = HTTP_GET;
+    memset(&bad_multi, 0, sizeof(bad_multi));
+    bad_multi.count = 1;
+    bad_multi.requests = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              http_libsoup3_send_multi(ctx, NULL, &bad_multi, futs));
+
+    null_reqs[0] = &r1;
+    null_reqs[1] = NULL;
+    bad_multi.count = 2;
+    bad_multi.requests = null_reqs;
+    memset(&f1, 0, sizeof(f1));
+    memset(&f2, 0, sizeof(f2));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              http_libsoup3_send_multi(ctx, NULL, &bad_multi, futs));
+    ASSERT_EQ(1, f2.is_ready);
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, f2.error_code);
+
+    bad_futs[0] = &f1;
+    bad_futs[1] = NULL;
+    memset(&f1, 0, sizeof(f1));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              http_libsoup3_send_multi(ctx, NULL, &multi, bad_futs));
   }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)

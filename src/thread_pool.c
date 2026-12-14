@@ -70,12 +70,14 @@ struct AbstractHttpCond {
 
 NO_DISCARD c_abstract_http_error_t
 abstract_http_mutex_init(struct AbstractHttpMutex **mutex) {
+  struct AbstractHttpMutex *m;
   if (!mutex)
     return C_ABSTRACT_HTTP_ERR_INVAL;
-  *mutex = (struct AbstractHttpMutex *)malloc(sizeof(struct AbstractHttpMutex));
-  if (!*mutex)
+  m = (struct AbstractHttpMutex *)malloc(sizeof(struct AbstractHttpMutex));
+  if (!m)
     return C_ABSTRACT_HTTP_ERR_NOMEM;
-  InitializeCriticalSection(&(*mutex)->cs);
+  InitializeCriticalSection(&m->cs);
+  *mutex = m;
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -124,18 +126,24 @@ abstract_http_mutex_free(struct AbstractHttpMutex *mutex) {
 
 NO_DISCARD c_abstract_http_error_t
 abstract_http_cond_init(struct AbstractHttpCond **cond) {
+  struct AbstractHttpCond *c;
   if (!cond)
     return C_ABSTRACT_HTTP_ERR_INVAL;
-  *cond = (struct AbstractHttpCond *)malloc(sizeof(struct AbstractHttpCond));
-  if (!*cond)
+  c = (struct AbstractHttpCond *)malloc(sizeof(struct AbstractHttpCond));
+  if (!c)
     return C_ABSTRACT_HTTP_ERR_NOMEM;
 #if (defined(_MSC_VER) && _MSC_VER < 1600) ||                                  \
     (defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600)
-  (*cond)->semaphore = CreateSemaphore(NULL, 0, MAXLONG, NULL);
-  (*cond)->waiters = 0;
+  c->semaphore = CreateSemaphore(NULL, 0, MAXLONG, NULL);
+  if (!c->semaphore) {
+    free(c);
+    return C_ABSTRACT_HTTP_ERR_IO;
+  }
+  c->waiters = 0;
 #else
-  InitializeConditionVariable(&(*cond)->cv);
+  InitializeConditionVariable(&c->cv);
 #endif
+  *cond = c;
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -387,15 +395,17 @@ struct AbstractHttpCond {
 
 NO_DISCARD c_abstract_http_error_t
 abstract_http_mutex_init(struct AbstractHttpMutex **mutex) {
+  struct AbstractHttpMutex *m;
   if (!mutex)
     return C_ABSTRACT_HTTP_ERR_INVAL;
-  *mutex = (struct AbstractHttpMutex *)malloc(sizeof(struct AbstractHttpMutex));
-  if (!*mutex)
+  m = (struct AbstractHttpMutex *)malloc(sizeof(struct AbstractHttpMutex));
+  if (!m)
     return C_ABSTRACT_HTTP_ERR_NOMEM;
-  if (pthread_mutex_init(&(*mutex)->mtx, NULL) != 0) {
-    free(*mutex);
+  if (pthread_mutex_init(&m->mtx, NULL) != 0) {
+    free(m);
     return C_ABSTRACT_HTTP_ERR_IO;
   }
+  *mutex = m;
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -444,15 +454,17 @@ abstract_http_mutex_free(struct AbstractHttpMutex *mutex) {
 
 NO_DISCARD c_abstract_http_error_t
 abstract_http_cond_init(struct AbstractHttpCond **cond) {
+  struct AbstractHttpCond *c;
   if (!cond)
     return C_ABSTRACT_HTTP_ERR_INVAL;
-  *cond = (struct AbstractHttpCond *)malloc(sizeof(struct AbstractHttpCond));
-  if (!*cond)
+  c = (struct AbstractHttpCond *)malloc(sizeof(struct AbstractHttpCond));
+  if (!c)
     return C_ABSTRACT_HTTP_ERR_NOMEM;
-  if (pthread_cond_init(&(*cond)->cond, NULL) != 0) {
-    free(*cond);
+  if (pthread_cond_init(&c->cond, NULL) != 0) {
+    free(c);
     return C_ABSTRACT_HTTP_ERR_IO;
   }
+  *cond = c;
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -741,22 +753,27 @@ NO_DISCARD c_abstract_http_error_t abstract_http_thread_pool_init(
     if (tc_rc != C_ABSTRACT_HTTP_SUCCESS) {
       c_abstract_http_error_t berr;
       c_abstract_http_error_t cleanup_err;
+      int locked = 0;
       /* If we fail partway, trigger stop and join what we have */
       cleanup_err = abstract_http_mutex_lock(p->lock);
       if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
-        goto init_join_threads;
+        goto init_signal_stop;
       }
+      locked = 1;
+    init_signal_stop:
       p->stop = 1;
       berr = ABSTRACT_HTTP_COND_BROADCAST(p->cond);
       if (berr != C_ABSTRACT_HTTP_SUCCESS) {
         LOG_DEBUG("abstract_http_thread_pool_init: broadcast failed with %d",
                   (int)berr);
       }
-      cleanup_err = abstract_http_mutex_unlock(p->lock);
-      if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
-        LOG_DEBUG("abstract_http_thread_pool_init: unlock failed with %d",
-                  (int)cleanup_err);
-        goto init_join_threads;
+      if (locked) {
+        cleanup_err = abstract_http_mutex_unlock(p->lock);
+        if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
+          LOG_DEBUG("abstract_http_thread_pool_init: unlock failed with %d",
+                    (int)cleanup_err);
+          goto init_join_threads;
+        }
       }
     init_join_threads:
       while (i > 0) {
@@ -764,15 +781,23 @@ NO_DISCARD c_abstract_http_error_t abstract_http_thread_pool_init(
         THREAD_POOL_JOIN_ACCUM(p->threads[i], cleanup_err);
       }
       {
-        c_abstract_http_error_t rc = abstract_http_cond_free(p->cond);
-        c_abstract_http_error_t m_rc = abstract_http_mutex_free(p->lock);
+        c_abstract_http_error_t rc;
+        c_abstract_http_error_t m_rc;
+        rc = abstract_http_cond_free(p->cond);
+        if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+          goto init_free_mutex;
+        }
+      init_free_mutex:;
+        m_rc = abstract_http_mutex_free(p->lock);
+        if (m_rc != C_ABSTRACT_HTTP_SUCCESS) {
+          free(p->threads);
+          free(p);
+          return (rc != C_ABSTRACT_HTTP_SUCCESS) ? rc : m_rc;
+        }
         free(p->threads);
         free(p);
         if (rc != C_ABSTRACT_HTTP_SUCCESS) {
           return rc;
-        }
-        if (m_rc != C_ABSTRACT_HTTP_SUCCESS) {
-          return m_rc;
         }
       }
       if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
@@ -855,22 +880,33 @@ abstract_http_thread_pool_push(struct AbstractHttpThreadPool *pool,
       return C_ABSTRACT_HTTP_ERR_INVAL;
     }
 
-    if (!pool->head) {
-      pool->head = task;
-      pool->tail = task;
-    } else {
-      pool->tail->next = task;
-      pool->tail = task;
-    }
-
-    err = abstract_http_cond_signal(pool->cond);
-    if (err != C_ABSTRACT_HTTP_SUCCESS) {
-      c_abstract_http_error_t unlock_err =
-          abstract_http_mutex_unlock(pool->lock);
-      if (unlock_err != C_ABSTRACT_HTTP_SUCCESS) {
-        return unlock_err;
+    {
+      struct TaskNode *prev_tail = pool->tail;
+      if (!pool->head) {
+        pool->head = task;
+        pool->tail = task;
+      } else {
+        pool->tail->next = task;
+        pool->tail = task;
       }
-      return err;
+
+      err = abstract_http_cond_signal(pool->cond);
+      if (err != C_ABSTRACT_HTTP_SUCCESS) {
+        c_abstract_http_error_t unlock_err;
+        if (!prev_tail) {
+          pool->head = NULL;
+          pool->tail = NULL;
+        } else {
+          prev_tail->next = NULL;
+          pool->tail = prev_tail;
+        }
+        free(task);
+        unlock_err = abstract_http_mutex_unlock(pool->lock);
+        if (unlock_err != C_ABSTRACT_HTTP_SUCCESS) {
+          return unlock_err;
+        }
+        return err;
+      }
     }
     {
       c_abstract_http_error_t unlock_err =
@@ -950,14 +986,23 @@ abstract_http_thread_pool_free(struct AbstractHttpThreadPool *pool) {
   }
 
   {
-    c_abstract_http_error_t rc = abstract_http_cond_free(pool->cond);
-    c_abstract_http_error_t m_rc = abstract_http_mutex_free(pool->lock);
+    c_abstract_http_error_t rc;
+    c_abstract_http_error_t m_rc;
+    rc = abstract_http_cond_free(pool->cond);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto free_pool_mutex;
+    }
+  free_pool_mutex:;
+    m_rc = abstract_http_mutex_free(pool->lock);
+    if (m_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      free(pool->threads);
+      free(pool);
+      return (rc != C_ABSTRACT_HTTP_SUCCESS) ? rc : m_rc;
+    }
     free(pool->threads);
     free(pool);
     if (rc != C_ABSTRACT_HTTP_SUCCESS)
       return rc;
-    if (m_rc != C_ABSTRACT_HTTP_SUCCESS)
-      return m_rc;
   }
   LOG_DEBUG("abstract_http_thread_pool_free: Exiting");
   return join_err;
@@ -1077,6 +1122,9 @@ NO_DISCARD c_abstract_http_error_t abstract_http_thread_pool_test_inject_task(
     t->arg = NULL;
     t->next = pool->head;
     pool->head = t;
+    if (!pool->tail) {
+      pool->tail = t;
+    }
   }
   return C_ABSTRACT_HTTP_SUCCESS;
 }

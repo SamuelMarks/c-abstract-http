@@ -229,20 +229,22 @@ http_raw_context_init(struct HttpTransportContext **ctx) {
 NO_DISCARD c_abstract_http_error_t
 http_raw_context_free(struct HttpTransportContext *ctx) {
   struct RawCtx *c = (struct RawCtx *)ctx;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t prc = C_ABSTRACT_HTTP_SUCCESS;
   LOG_DEBUG("http_raw_context_free: Entering");
   if (c) {
-    c_abstract_http_error_t prc;
-    c_abstract_http_error_t rc = http_config_free(&c->config);
+    rc = http_config_free(&c->config);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(c);
-      return rc;
+      goto raw_free_pool;
     }
+  raw_free_pool:;
     prc = raw_pool_clear(c);
     if (prc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(c);
-      return prc;
+      goto raw_free_ctx;
     }
+  raw_free_ctx:;
     free(c);
+    return (rc != C_ABSTRACT_HTTP_SUCCESS) ? rc : prc;
   }
   LOG_DEBUG("http_raw_context_free: Exiting");
   return C_ABSTRACT_HTTP_SUCCESS;
@@ -517,6 +519,7 @@ http_raw_send(struct HttpTransportContext *ctx, const struct HttpRequest *req,
   if (!req || !res) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
+  *res = NULL;
   rc = parse_url(req->url, &host, &port, &path, &is_https);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     return rc;
@@ -533,7 +536,7 @@ NO_DISCARD c_abstract_http_error_t http_raw_send_multi(
     const struct HttpMultiRequest *reqs, struct HttpFuture **future) {
   size_t i;
   (void)loop;
-  if (!ctx || !reqs || !future) {
+  if (!ctx || !reqs || !future || (reqs->count > 0 && !reqs->requests)) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
   for (i = 0; i < reqs->count; ++i) {
@@ -1023,7 +1026,8 @@ raw_build_wire_request(const struct RawCtx *c, const struct HttpRequest *req,
                        int use_proxy_abs_uri, char **out_buf, size_t *out_len) {
   size_t req_cap = 1024;
   size_t req_len = 0;
-  char *request_buf;
+  char *request_buf = NULL;
+  char *pauth = NULL;
   const char *method_str = NULL;
   const char *target = use_proxy_abs_uri ? req->url : path;
   const char *ver_str = "HTTP/1.1";
@@ -1031,13 +1035,16 @@ raw_build_wire_request(const struct RawCtx *c, const struct HttpRequest *req,
   int has_ua = 0;
   int has_cl = 0;
   int has_conn = 0;
-  size_t i;
-  size_t start_need;
-  c_abstract_http_error_t rc;
+  size_t i = 0;
+  size_t start_need = 0;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+
+  *out_buf = NULL;
+  *out_len = 0;
 
   rc = raw_method_str(req->method, &method_str);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
 
   if (c && (c->config.version_mask & (unsigned int)HTTP_VERSION_1_0) &&
@@ -1063,7 +1070,8 @@ raw_build_wire_request(const struct RawCtx *c, const struct HttpRequest *req,
   }
   request_buf = (char *)malloc(req_cap);
   if (!request_buf) {
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
 #if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
@@ -1087,8 +1095,7 @@ raw_build_wire_request(const struct RawCtx *c, const struct HttpRequest *req,
     }
     rc = raw_ensure_req_cap(&request_buf, &req_cap, req_len, line_len, 1);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(request_buf);
-      return rc;
+      goto cleanup;
     }
 #if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
     sprintf_s(request_buf + req_len, req_cap - req_len, "%s: %s\r\n",
@@ -1105,8 +1112,7 @@ raw_build_wire_request(const struct RawCtx *c, const struct HttpRequest *req,
     size_t ua_len = strlen(c->config.user_agent) + 14;
     rc = raw_ensure_req_cap(&request_buf, &req_cap, req_len, ua_len, 1);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(request_buf);
-      return rc;
+      goto cleanup;
     }
 #if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
     sprintf_s(request_buf + req_len, req_cap - req_len, "User-Agent: %s\r\n",
@@ -1119,24 +1125,21 @@ raw_build_wire_request(const struct RawCtx *c, const struct HttpRequest *req,
   }
 
   if (use_proxy_abs_uri && c && c->config.proxy_username) {
-    char *pauth = NULL;
     size_t palen;
     rc = raw_build_proxy_auth_line(c->config.proxy_username,
                                    c->config.proxy_password, &pauth);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(request_buf);
-      return rc;
+      goto cleanup;
     }
     palen = strlen(pauth);
     rc = raw_ensure_req_cap(&request_buf, &req_cap, req_len, palen, 1);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(pauth);
-      free(request_buf);
-      return rc;
+      goto cleanup;
     }
     memcpy(request_buf + req_len, pauth, palen + 1);
     req_len += palen;
     free(pauth);
+    pauth = NULL;
   }
 
   if (req->read_chunk) {
@@ -1165,8 +1168,7 @@ raw_build_wire_request(const struct RawCtx *c, const struct HttpRequest *req,
     }
     rc = raw_ensure_req_cap(&request_buf, &req_cap, req_len, strlen(shdr), 2);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(request_buf);
-      return rc;
+      goto cleanup;
     }
     memcpy(request_buf + req_len, shdr, strlen(shdr));
     req_len += strlen(shdr);
@@ -1177,15 +1179,13 @@ raw_build_wire_request(const struct RawCtx *c, const struct HttpRequest *req,
       rc = req->read_chunk(req->read_chunk_user_data, chunk, sizeof(chunk),
                            &nread);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(request_buf);
-        return rc;
+        goto cleanup;
       }
       if (nread == 0) {
         if (use_chunked) {
           rc = raw_ensure_req_cap(&request_buf, &req_cap, req_len, 5, 2);
           if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-            free(request_buf);
-            return rc;
+            goto cleanup;
           }
           memcpy(request_buf + req_len, "0\r\n\r\n", 5);
           req_len += 5;
@@ -1205,8 +1205,7 @@ raw_build_wire_request(const struct RawCtx *c, const struct HttpRequest *req,
         rc = raw_ensure_req_cap(&request_buf, &req_cap, req_len,
                                 chlen + nread + 2, 2);
         if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-          free(request_buf);
-          return rc;
+          goto cleanup;
         }
         memcpy(request_buf + req_len, chdr, chlen);
         req_len += chlen;
@@ -1217,8 +1216,7 @@ raw_build_wire_request(const struct RawCtx *c, const struct HttpRequest *req,
       } else {
         rc = raw_ensure_req_cap(&request_buf, &req_cap, req_len, nread, 2);
         if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-          free(request_buf);
-          return rc;
+          goto cleanup;
         }
         memcpy(request_buf + req_len, chunk, nread);
         req_len += nread;
@@ -1245,8 +1243,7 @@ raw_build_wire_request(const struct RawCtx *c, const struct HttpRequest *req,
     rc = raw_ensure_req_cap(&request_buf, &req_cap, req_len,
                             strlen(len_buf) + req->body_len, 2);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(request_buf);
-      return rc;
+      goto cleanup;
     }
     memcpy(request_buf + req_len, len_buf, strlen(len_buf));
     req_len += strlen(len_buf);
@@ -1255,8 +1252,7 @@ raw_build_wire_request(const struct RawCtx *c, const struct HttpRequest *req,
   } else {
     rc = raw_ensure_req_cap(&request_buf, &req_cap, req_len, 2, 2);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(request_buf);
-      return rc;
+      goto cleanup;
     }
     memcpy(request_buf + req_len, "\r\n", 3);
     req_len += 2;
@@ -1264,7 +1260,13 @@ raw_build_wire_request(const struct RawCtx *c, const struct HttpRequest *req,
 
   *out_buf = request_buf;
   *out_len = req_len;
-  return C_ABSTRACT_HTTP_SUCCESS;
+  request_buf = NULL;
+  rc = C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  free(pauth);
+  free(request_buf);
+  return rc;
 }
 
 /**
@@ -2476,18 +2478,19 @@ raw_send_single_hop(struct RawCtx *rctx, const struct HttpRequest *req,
   int proxy_port = 80;
   int socks_mode = 0;
   int has_proxy = 0;
-  const char *dial_host;
-  int dial_port;
+  const char *dial_host = NULL;
+  int dial_port = 80;
   int use_proxy_abs_uri = 0;
   int reused = 0;
+  int conn_owned = 0;
   int framing_complete = 0;
   const struct HttpRawTlsHooks *tls_hooks = NULL;
   void *tls_sess = NULL;
   char *request_buf = NULL;
   size_t req_len = 0;
   char recv_buf[8192];
-  c_abstract_http_error_t rc;
-  c_abstract_http_error_t rc_send;
+  struct HttpResponse *new_res = NULL;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   int recv_failed = 0;
   size_t body_len = 0;
   char *body = NULL;
@@ -2499,29 +2502,27 @@ raw_send_single_hop(struct RawCtx *rctx, const struct HttpRequest *req,
   long read_to =
       math_raw_timeout_ms(rctx, rctx ? rctx->config.read_timeout_ms : 0);
 
+  *res = NULL;
+
   rc = parse_url(req->url, &host, &port, &path, &is_https);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
 
   if (is_https) {
     if (rctx && rctx->config.tls_version_mask != 0 &&
         (rctx->config.tls_version_mask & (unsigned int)HTTP_TLS_VERSION_ANY) ==
             0) {
-      free(host);
-      free(path);
-      return C_ABSTRACT_HTTP_ERR_NOTSUP;
+      rc = C_ABSTRACT_HTTP_ERR_NOTSUP;
+      goto cleanup;
     }
     rc = raw_resolve_tls_hooks(rctx, &tls_hooks);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(host);
-      free(path);
-      return rc;
+      goto cleanup;
     }
     if (!tls_hooks) {
-      free(host);
-      free(path);
-      return C_ABSTRACT_HTTP_ERR_NOTSUP;
+      rc = C_ABSTRACT_HTTP_ERR_NOTSUP;
+      goto cleanup;
     }
   }
 
@@ -2529,9 +2530,7 @@ raw_send_single_hop(struct RawCtx *rctx, const struct HttpRequest *req,
     rc = raw_parse_proxy_url(rctx->config.proxy_url, &proxy_host, &proxy_port,
                              &socks_mode);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(host);
-      free(path);
-      return rc;
+      goto cleanup;
     }
     has_proxy = 1;
     dial_host = proxy_host;
@@ -2545,72 +2544,66 @@ raw_send_single_hop(struct RawCtx *rctx, const struct HttpRequest *req,
   rc = raw_pool_checkout(rctx, is_https, host, port, &sock, &tls_hooks,
                          &tls_sess, &reused);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(proxy_host);
-    free(host);
-    free(path);
-    return rc;
+    goto cleanup;
   }
 
-  if (!reused) {
+  if (reused) {
+    conn_owned = 1;
+  } else {
     rc = raw_dial_and_handshake(rctx, host, port, is_https, dial_host,
                                 dial_port, has_proxy, socks_mode, conn_to,
                                 tls_hooks, &sock, &tls_sess);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(proxy_host);
-      free(host);
-      free(path);
-      return rc;
+      goto cleanup;
     }
+    conn_owned = 1;
   }
 
   rc = raw_build_wire_request(rctx, req, host, path, use_proxy_abs_uri,
                               &request_buf, &req_len);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(proxy_host);
-    free(host);
-    free(path);
-    return raw_close_conn(sock, tls_hooks, tls_sess, rc);
+    goto cleanup;
   }
   free(path);
   path = NULL;
 
-  rc_send = raw_io_write_all(sock, tls_hooks, tls_sess, request_buf, req_len,
-                             write_to);
-  if (rc_send != C_ABSTRACT_HTTP_SUCCESS) {
+  rc = raw_io_write_all(sock, tls_hooks, tls_sess, request_buf, req_len,
+                        write_to);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     if (!reused) {
-      free(request_buf);
-      free(proxy_host);
-      free(host);
-      return raw_close_conn(sock, tls_hooks, tls_sess, rc_send);
+      goto cleanup;
     }
-    {
-      c_abstract_http_error_t cl_rc =
-          raw_stale_conn_free(sock, tls_hooks, tls_sess);
-      if (cl_rc != C_ABSTRACT_HTTP_SUCCESS) {
-        LOG_DEBUG("raw_send_single_hop: stale close returned %d", (int)cl_rc);
-      }
-      reused = 0;
-      rc = raw_dial_and_handshake(rctx, host, port, is_https, dial_host,
-                                  dial_port, has_proxy, socks_mode, conn_to,
-                                  tls_hooks, &sock, &tls_sess);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(request_buf);
-        free(proxy_host);
-        free(host);
-        return rc;
-      }
-      {
-        c_abstract_http_error_t retry_rc = raw_io_write_all(
-            sock, tls_hooks, tls_sess, request_buf, req_len, write_to);
-        if (retry_rc != C_ABSTRACT_HTTP_SUCCESS) {
-          free(request_buf);
-          free(proxy_host);
-          free(host);
-          return raw_close_conn(sock, tls_hooks, tls_sess, retry_rc);
-        }
-      }
+    goto retry_stale_write;
+  }
+  goto after_initial_write;
+
+retry_stale_write:;
+  {
+    conn_owned = 0;
+    rc = raw_stale_conn_free(sock, tls_hooks, tls_sess);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      LOG_DEBUG("raw_send_single_hop: stale close returned %d", (int)rc);
+      goto dial_after_stale_write;
+    }
+  dial_after_stale_write:;
+    sock = RAW_INVALID_SOCKET;
+    tls_sess = NULL;
+    reused = 0;
+    rc = raw_dial_and_handshake(rctx, host, port, is_https, dial_host,
+                                dial_port, has_proxy, socks_mode, conn_to,
+                                tls_hooks, &sock, &tls_sess);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup;
+    }
+    conn_owned = 1;
+    rc = raw_io_write_all(sock, tls_hooks, tls_sess, request_buf, req_len,
+                          write_to);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup;
     }
   }
+
+after_initial_write:;
   if (!reused) {
     free(request_buf);
     request_buf = NULL;
@@ -2618,28 +2611,23 @@ raw_send_single_hop(struct RawCtx *rctx, const struct HttpRequest *req,
     proxy_host = NULL;
   }
 
-  *res = (struct HttpResponse *)calloc(1, sizeof(struct HttpResponse));
+  new_res = (struct HttpResponse *)calloc(1, sizeof(struct HttpResponse));
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   if (g_mock_raw_res_alloc_fail) {
-    free(*res);
-    *res = NULL;
+    free(new_res);
+    new_res = NULL;
   }
 #endif
-  if (!*res) {
-    free(request_buf);
-    free(proxy_host);
-    free(host);
-    return raw_close_conn(sock, tls_hooks, tls_sess, C_ABSTRACT_HTTP_ERR_NOMEM);
+  if (!new_res) {
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
-  rc = raw_response_init_checked(*res);
+  rc = raw_response_init_checked(new_res);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(*res);
-    *res = NULL;
-    free(request_buf);
-    free(proxy_host);
-    free(host);
-    return raw_close_conn(sock, tls_hooks, tls_sess, rc);
+    free(new_res);
+    new_res = NULL;
+    goto cleanup;
   }
 
   body_cap = 8192;
@@ -2650,18 +2638,8 @@ raw_send_single_hop(struct RawCtx *rctx, const struct HttpRequest *req,
 #endif
     body = (char *)malloc(body_cap);
   if (!body) {
-    c_abstract_http_error_t rch = http_response_free(*res);
-    free(request_buf);
-    free(proxy_host);
-    free(host);
-    if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-      free(*res);
-      *res = NULL;
-      return raw_close_conn(sock, tls_hooks, tls_sess, rch);
-    }
-    free(*res);
-    *res = NULL;
-    return raw_close_conn(sock, tls_hooks, tls_sess, C_ABSTRACT_HTTP_ERR_NOMEM);
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
   for (;;) {
@@ -2673,38 +2651,12 @@ raw_send_single_hop(struct RawCtx *rctx, const struct HttpRequest *req,
       rc = tls_hooks->read(tls_sess, recv_buf, sizeof(recv_buf), &nr_bytes,
                            &want);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        c_abstract_http_error_t rch;
-        free(request_buf);
-        free(proxy_host);
-        free(host);
-        free(body);
-        rch = http_response_free(*res);
-        if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-          free(*res);
-          *res = NULL;
-          return raw_close_conn(sock, tls_hooks, tls_sess, rch);
-        }
-        free(*res);
-        *res = NULL;
-        return raw_close_conn(sock, tls_hooks, tls_sess, rc);
+        goto cleanup;
       }
       if (want != 0) {
         rc = raw_wait_socket(sock, want, read_to);
         if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-          c_abstract_http_error_t rch;
-          free(request_buf);
-          free(proxy_host);
-          free(host);
-          free(body);
-          rch = http_response_free(*res);
-          if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-            free(*res);
-            *res = NULL;
-            return raw_close_conn(sock, tls_hooks, tls_sess, rch);
-          }
-          free(*res);
-          *res = NULL;
-          return raw_close_conn(sock, tls_hooks, tls_sess, rc);
+          goto cleanup;
         }
         continue;
       }
@@ -2719,20 +2671,7 @@ raw_send_single_hop(struct RawCtx *rctx, const struct HttpRequest *req,
       int r_rc;
       rc = raw_wait_socket(sock, 1, read_to);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        c_abstract_http_error_t rch;
-        free(request_buf);
-        free(proxy_host);
-        free(host);
-        free(body);
-        rch = http_response_free(*res);
-        if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-          free(*res);
-          *res = NULL;
-          return raw_close_conn(sock, tls_hooks, tls_sess, rch);
-        }
-        free(*res);
-        *res = NULL;
-        return raw_close_conn(sock, tls_hooks, tls_sess, rc);
+        goto cleanup;
       }
       r_rc = (int)recv(sock, recv_buf, sizeof(recv_buf), 0);
       if (r_rc <= 0 && reused && body_len == 0) {
@@ -2755,46 +2694,29 @@ raw_send_single_hop(struct RawCtx *rctx, const struct HttpRequest *req,
     }
 
     if (stale_eof) {
-      c_abstract_http_error_t cl_rc =
-          raw_stale_conn_free(sock, tls_hooks, tls_sess);
-      if (cl_rc != C_ABSTRACT_HTTP_SUCCESS) {
-        LOG_DEBUG("raw_send_single_hop: stale eof close returned %d",
-                  (int)cl_rc);
+      conn_owned = 0;
+      rc = raw_stale_conn_free(sock, tls_hooks, tls_sess);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        LOG_DEBUG("raw_send_single_hop: stale eof close returned %d", (int)rc);
+        goto dial_after_stale_eof;
       }
+    dial_after_stale_eof:;
+      sock = RAW_INVALID_SOCKET;
+      tls_sess = NULL;
       reused = 0;
       rc = raw_dial_and_handshake(rctx, host, port, is_https, dial_host,
                                   dial_port, has_proxy, socks_mode, conn_to,
                                   tls_hooks, &sock, &tls_sess);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        c_abstract_http_error_t rch;
-        free(request_buf);
-        free(proxy_host);
-        free(host);
-        free(body);
-        rch = http_response_free(*res);
-        free(*res);
-        *res = NULL;
-        if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-          return rch;
-        }
-        return rc;
+        goto cleanup;
       }
+      conn_owned = 1;
       free(proxy_host);
       proxy_host = NULL;
       rc = raw_io_write_all(sock, tls_hooks, tls_sess, request_buf, req_len,
                             write_to);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        c_abstract_http_error_t rch;
-        free(request_buf);
-        free(host);
-        free(body);
-        rch = http_response_free(*res);
-        free(*res);
-        *res = NULL;
-        if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-          return raw_close_conn(sock, tls_hooks, tls_sess, rch);
-        }
-        return raw_close_conn(sock, tls_hooks, tls_sess, rc);
+        goto cleanup;
       }
       free(request_buf);
       request_buf = NULL;
@@ -2836,90 +2758,69 @@ raw_send_single_hop(struct RawCtx *rctx, const struct HttpRequest *req,
       break;
     }
   }
-  free(request_buf);
-  free(proxy_host);
 
   if (!rctx || !rctx->config.keep_alive_enabled || recv_failed) {
-    free(host);
+    conn_owned = 0;
     rc = raw_close_conn(
         sock, tls_hooks, tls_sess,
         recv_failed == 2
             ? C_ABSTRACT_HTTP_ERR_NOMEM
             : (recv_failed ? C_ABSTRACT_HTTP_ERR_IO : C_ABSTRACT_HTTP_SUCCESS));
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      c_abstract_http_error_t rch = http_response_free(*res);
-      free(body);
-      if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-        free(*res);
-        *res = NULL;
-        return rch;
-      }
-      free(*res);
-      *res = NULL;
-      return rc;
+      goto cleanup;
     }
-    rc = raw_parse_wire_response(body, body_len, req, *res);
+    rc = raw_parse_wire_response(body, body_len, req, new_res);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      c_abstract_http_error_t rch;
-      free(body);
-      rch = http_response_free(*res);
-      if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-        free(*res);
-        *res = NULL;
-        return rch;
-      }
-      free(*res);
-      *res = NULL;
-      return rc;
+      goto cleanup;
+    }
+  } else {
+    rc = raw_parse_wire_response(body, body_len, req, new_res);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup;
     }
     free(body);
-    return C_ABSTRACT_HTTP_SUCCESS;
+    body = NULL;
+    if (math_raw_can_keep_alive(rctx, req, new_res, framing_complete)) {
+      conn_owned = 0;
+      rc = raw_pool_checkin(rctx, is_https, host, port, sock, tls_hooks,
+                            tls_sess);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        goto cleanup;
+      }
+    } else {
+      conn_owned = 0;
+      rc = raw_close_conn(sock, tls_hooks, tls_sess, C_ABSTRACT_HTTP_SUCCESS);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        goto cleanup;
+      }
+    }
   }
 
-  rc = raw_parse_wire_response(body, body_len, req, *res);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    c_abstract_http_error_t rch;
-    free(body);
-    free(host);
-    rch = http_response_free(*res);
-    free(*res);
-    *res = NULL;
-    if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-      return raw_close_conn(sock, tls_hooks, tls_sess, rch);
+  *res = new_res;
+  new_res = NULL;
+  rc = C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:;
+  free(body);
+  free(request_buf);
+  free(proxy_host);
+  free(path);
+  free(host);
+  if (new_res) {
+    c_abstract_http_error_t saved_rc = rc;
+    rc = http_response_free(new_res);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      saved_rc = rc;
+      goto free_new_res_ptr;
     }
+  free_new_res_ptr:;
+    rc = saved_rc;
+    free(new_res);
+  }
+  if (conn_owned) {
     return raw_close_conn(sock, tls_hooks, tls_sess, rc);
   }
-  free(body);
-
-  if (math_raw_can_keep_alive(rctx, req, *res, framing_complete)) {
-    rc =
-        raw_pool_checkin(rctx, is_https, host, port, sock, tls_hooks, tls_sess);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      c_abstract_http_error_t rch;
-      free(host);
-      rch = http_response_free(*res);
-      free(*res);
-      *res = NULL;
-      if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-        return rch;
-      }
-      return rc;
-    }
-    free(host);
-  } else {
-    free(host);
-    rc = raw_close_conn(sock, tls_hooks, tls_sess, C_ABSTRACT_HTTP_SUCCESS);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      c_abstract_http_error_t rch = http_response_free(*res);
-      free(*res);
-      *res = NULL;
-      if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-        return rch;
-      }
-      return rc;
-    }
-  }
-  return C_ABSTRACT_HTTP_SUCCESS;
+  return rc;
 }
 
 /**
@@ -3132,6 +3033,7 @@ http_raw_send(struct HttpTransportContext *ctx, const struct HttpRequest *req,
     LOG_DEBUG("http_raw_send: Error EINVAL");
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
+  *res = NULL;
 
   rc = raw_prepare_effective_req(req, &flat_req, &flattened, &eff_req);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
@@ -3399,8 +3301,17 @@ raw_sm_finish_slot(struct RawMultiSlot *slot, struct HttpResponse *res,
   if (td_rc != C_ABSTRACT_HTTP_SUCCESS) {
     c_abstract_http_error_t eff_err =
         (status != C_ABSTRACT_HTTP_SUCCESS) ? status : td_rc;
-    c_abstract_http_error_t st_rc =
-        raw_sm_settle_slot_state(slot, res, eff_err);
+    c_abstract_http_error_t st_rc;
+    if (res) {
+      st_rc = http_response_free(res);
+      if (st_rc != C_ABSTRACT_HTTP_SUCCESS) {
+        eff_err = st_rc;
+        goto settle_teardown_err_slot;
+      }
+    }
+  settle_teardown_err_slot:;
+    free(res);
+    st_rc = raw_sm_settle_slot_state(slot, NULL, eff_err);
     if (st_rc != C_ABSTRACT_HTTP_SUCCESS) {
       return st_rc;
     }
@@ -3536,8 +3447,14 @@ raw_sm_io_cb(struct ModalityEventLoop *loop, int fd, int events,
 #if defined(_WIN32)
     int optlen = (int)sizeof(so_err);
     if (getsockopt(slot->sock, SOL_SOCKET, SO_ERROR, (char *)&so_err,
-                   &optlen) != 0 ||
-        so_err != 0) {
+                   &optlen) != 0) {
+      return raw_sm_finish_slot(slot, NULL, C_ABSTRACT_HTTP_ERR_IO);
+    }
+    if (so_err == WSAEWOULDBLOCK || so_err == WSAEINPROGRESS ||
+        so_err == WSAEALREADY) {
+      return C_ABSTRACT_HTTP_SUCCESS;
+    }
+    if (so_err != 0) {
       return raw_sm_finish_slot(slot, NULL, C_ABSTRACT_HTTP_ERR_IO);
     }
 #else
@@ -3561,8 +3478,12 @@ raw_sm_io_cb(struct ModalityEventLoop *loop, int fd, int events,
       return raw_sm_finish_slot(slot, NULL, rc);
     }
     if (want != 0) {
-      return http_loop_mod_fd(loop, (int)slot->sock,
-                              want == 1 ? HTTP_LOOP_READ : HTTP_LOOP_WRITE);
+      rc = http_loop_mod_fd(loop, (int)slot->sock,
+                            want == 1 ? HTTP_LOOP_READ : HTTP_LOOP_WRITE);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        return raw_sm_finish_slot(slot, NULL, rc);
+      }
+      return C_ABSTRACT_HTTP_SUCCESS;
     }
     slot->phase = RAW_SM_WRITE_REQ;
     rc = http_loop_mod_fd(loop, (int)slot->sock, HTTP_LOOP_WRITE);
@@ -3582,8 +3503,12 @@ raw_sm_io_cb(struct ModalityEventLoop *loop, int fd, int events,
           return raw_sm_finish_slot(slot, NULL, rc);
         }
         if (want != 0) {
-          return http_loop_mod_fd(loop, (int)slot->sock,
-                                  want == 1 ? HTTP_LOOP_READ : HTTP_LOOP_WRITE);
+          rc = http_loop_mod_fd(loop, (int)slot->sock,
+                                want == 1 ? HTTP_LOOP_READ : HTTP_LOOP_WRITE);
+          if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+            return raw_sm_finish_slot(slot, NULL, rc);
+          }
+          return C_ABSTRACT_HTTP_SUCCESS;
         }
         if (nw == 0) {
           return raw_sm_finish_slot(slot, NULL, C_ABSTRACT_HTTP_ERR_IO);
@@ -3594,8 +3519,12 @@ raw_sm_io_cb(struct ModalityEventLoop *loop, int fd, int events,
         size_t rem = slot->tx_len - slot->tx_off;
 #if defined(_WIN32)
         s_rc = (long)send(slot->sock, slot->tx_buf + slot->tx_off, (int)rem, 0);
-        if (s_rc < 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
-          return C_ABSTRACT_HTTP_SUCCESS;
+        if (s_rc < 0) {
+          int werr = WSAGetLastError();
+          if (werr == WSAEWOULDBLOCK || werr == WSAEINPROGRESS ||
+              werr == WSAENOTCONN) {
+            return C_ABSTRACT_HTTP_SUCCESS;
+          }
         }
 #else
 #if defined(MSG_NOSIGNAL)
@@ -3636,8 +3565,12 @@ raw_sm_io_cb(struct ModalityEventLoop *loop, int fd, int events,
         return raw_sm_finish_slot(slot, NULL, rc);
       }
       if (want != 0) {
-        return http_loop_mod_fd(loop, (int)slot->sock,
-                                want == 1 ? HTTP_LOOP_READ : HTTP_LOOP_WRITE);
+        rc = http_loop_mod_fd(loop, (int)slot->sock,
+                              want == 1 ? HTTP_LOOP_READ : HTTP_LOOP_WRITE);
+        if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+          return raw_sm_finish_slot(slot, NULL, rc);
+        }
+        return C_ABSTRACT_HTTP_SUCCESS;
       }
       if (nr == 0) {
         return raw_sm_complete_response(slot);
@@ -3647,7 +3580,8 @@ raw_sm_io_cb(struct ModalityEventLoop *loop, int fd, int events,
       if (r_rc < 0) {
 #if defined(_WIN32)
         int werr = WSAGetLastError();
-        if (werr == WSAEWOULDBLOCK) {
+        if (werr == WSAEWOULDBLOCK || werr == WSAEINPROGRESS ||
+            werr == WSAENOTCONN) {
           return C_ABSTRACT_HTTP_SUCCESS;
         }
         if ((werr == WSAECONNRESET || werr == WSAECONNABORTED) &&
@@ -3803,7 +3737,8 @@ raw_sm_start_hop(struct RawMultiSlot *slot) {
   }
   if (conn_res < 0) {
 #if defined(_WIN32)
-    if (WSAGetLastError() != WSAEWOULDBLOCK)
+    int werr = WSAGetLastError();
+    if (werr != WSAEWOULDBLOCK && werr != WSAEINPROGRESS && werr != WSAEALREADY)
 #else
     if (errno != EINPROGRESS)
 #endif
@@ -3892,54 +3827,62 @@ raw_finish_multi_cleanup(struct RawMultiSlot *slots, size_t count,
                          struct ModalityEventLoop *caller_loop,
                          c_abstract_http_error_t primary_rc) {
   size_t i;
-  c_abstract_http_error_t cleanup_rc;
+  c_abstract_http_error_t first_cleanup_err = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t cleanup_rc = C_ABSTRACT_HTTP_SUCCESS;
 
   for (i = 0; i < count; ++i) {
-    c_abstract_http_error_t td_rc = raw_sm_teardown_io(&slots[i]);
-    if (td_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(slots[i].redir_url);
-      free(slots);
-      if (owned_loop) {
-        c_abstract_http_error_t lrc = http_loop_free(owned_loop);
-        if (lrc != C_ABSTRACT_HTTP_SUCCESS) {
-          return lrc;
-        }
+    cleanup_rc = raw_sm_teardown_io(&slots[i]);
+    if (cleanup_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      if (first_cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
+        first_cleanup_err = cleanup_rc;
       }
-      return td_rc;
+      goto raw_multi_clean_req;
     }
+  raw_multi_clean_req:;
     cleanup_rc =
         raw_cleanup_effective_req(&slots[i].flat_req, slots[i].flattened);
     if (cleanup_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(slots[i].redir_url);
-      free(slots);
-      if (owned_loop) {
-        c_abstract_http_error_t lrc = http_loop_free(owned_loop);
-        if (lrc != C_ABSTRACT_HTTP_SUCCESS) {
-          return lrc;
-        }
+      if (first_cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
+        first_cleanup_err = cleanup_rc;
       }
-      return cleanup_rc;
+      goto raw_multi_free_redir;
     }
+  raw_multi_free_redir:;
     free(slots[i].redir_url);
+    slots[i].redir_url = NULL;
   }
   free(slots);
 
   if (owned_loop) {
     cleanup_rc = http_loop_free(owned_loop);
     if (cleanup_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return cleanup_rc;
+      if (first_cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
+        first_cleanup_err = cleanup_rc;
+      }
+      goto raw_multi_done;
     }
   } else if (caller_loop) {
     cleanup_rc = abstract_http_event_loop_test_unstop(caller_loop);
     if (cleanup_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return cleanup_rc;
+      if (first_cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
+        first_cleanup_err = cleanup_rc;
+      }
+      goto raw_multi_wakeup;
     }
+  raw_multi_wakeup:;
     cleanup_rc = http_loop_wakeup(caller_loop);
     if (cleanup_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return cleanup_rc;
+      if (first_cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
+        first_cleanup_err = cleanup_rc;
+      }
+      goto raw_multi_done;
     }
   }
-  return primary_rc;
+raw_multi_done:;
+  return (first_cleanup_err != C_ABSTRACT_HTTP_SUCCESS)
+             ? first_cleanup_err
+             : ((primary_rc != C_ABSTRACT_HTTP_SUCCESS) ? primary_rc
+                                                        : cleanup_rc);
 }
 
 /** @brief Multiplex multiple HTTP requests non-blockingly on ModalityEventLoop
@@ -3956,7 +3899,7 @@ NO_DISCARD c_abstract_http_error_t http_raw_send_multi(
   c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   LOG_DEBUG("http_raw_send_multi: Entering");
-  if (!ctx || !reqs || !future) {
+  if (!ctx || !reqs || !future || (reqs->count > 0 && !reqs->requests)) {
     LOG_DEBUG("http_raw_send_multi: Error EINVAL");
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
@@ -4000,6 +3943,9 @@ NO_DISCARD c_abstract_http_error_t http_raw_send_multi(
     slots[i].orig_req = reqs->requests[i];
     slots[i].future = future[i];
     slots[i].sock = RAW_INVALID_SOCKET;
+  }
+
+  for (i = 0; i < reqs->count; ++i) {
     rc = raw_arm_multi_slot(&slots[i]);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       return raw_finish_multi_cleanup(
@@ -4274,29 +4220,44 @@ NO_DISCARD static c_abstract_http_error_t
 raw_edge_finish_step(struct RawMultiSlot *slot, struct HttpFuture *fut,
                      struct ModalityEventLoop *loop, int p0, int p1,
                      c_abstract_http_error_t primary_rc) {
-  c_abstract_http_error_t crc;
+  c_abstract_http_error_t first_err = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t crc = C_ABSTRACT_HTTP_SUCCESS;
+
   free(slot->redir_url);
   slot->redir_url = NULL;
   if (fut && fut->response) {
-    c_abstract_http_error_t rfr = http_response_free(fut->response);
-    free(fut->response);
+    struct HttpResponse *fres = fut->response;
     fut->response = NULL;
-    if (rfr != C_ABSTRACT_HTTP_SUCCESS) {
-      return raw_edge_close_fds_loop(loop, p0, p1, rfr);
+    crc = http_response_free(fres);
+    if (crc != C_ABSTRACT_HTTP_SUCCESS) {
+      first_err = crc;
+      free(fres);
+      goto raw_edge_step_teardown;
     }
+    free(fres);
   }
+raw_edge_step_teardown:;
   crc = raw_sm_teardown_io(slot);
   if (crc != C_ABSTRACT_HTTP_SUCCESS) {
-    return raw_edge_close_fds_loop(loop, p0, p1, crc);
-  }
-  {
-    c_abstract_http_error_t flat_rc =
-        raw_cleanup_effective_req(&slot->flat_req, slot->flattened);
-    if (flat_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return raw_edge_close_fds_loop(loop, p0, p1, flat_rc);
+    if (first_err == C_ABSTRACT_HTTP_SUCCESS) {
+      first_err = crc;
     }
+    goto raw_edge_step_flat;
   }
-  return raw_edge_close_fds_loop(loop, p0, p1, primary_rc);
+raw_edge_step_flat:;
+  crc = raw_cleanup_effective_req(&slot->flat_req, slot->flattened);
+  if (crc != C_ABSTRACT_HTTP_SUCCESS) {
+    if (first_err == C_ABSTRACT_HTTP_SUCCESS) {
+      first_err = crc;
+    }
+    goto raw_edge_step_close;
+  }
+raw_edge_step_close:;
+  return raw_edge_close_fds_loop(
+      loop, p0, p1,
+      (first_err != C_ABSTRACT_HTTP_SUCCESS)
+          ? first_err
+          : ((primary_rc != C_ABSTRACT_HTTP_SUCCESS) ? primary_rc : crc));
 }
 
 /**

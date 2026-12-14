@@ -755,6 +755,32 @@ static pthread_key_t co_fallback_key;
 static int co_fallback_initialized = 0;
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
+/** @brief Fault-injection flag for pthread failure tests */
+extern int g_mock_pthread_fail;
+
+/**
+ * @brief Check whether pthread_cond_init fault injection should trigger.
+ * @return 1 to inject failure, 0 to proceed normally.
+ */
+static int math_co_should_fail_cond_init(void) {
+  if (g_mock_pthread_fail == 4) {
+    return 1;
+  }
+  if (g_mock_pthread_fail == 5) {
+    g_mock_pthread_fail = 4;
+  }
+  return 0;
+}
+
+/**
+ * @brief Fault-injectable wrapper around pthread_cond_init.
+ * @param c Condition variable pointer.
+ * @param a Condition variable attributes pointer.
+ * @return 0 on success or non-zero on failure.
+ */
+#define CO_PTHREAD_COND_INIT_MOCK(c, a)                                        \
+  (math_co_should_fail_cond_init() ? 1 : pthread_cond_init((c), (a)))
+
 /**
  * @brief Resets fallback initialization state for testing.
  *
@@ -765,9 +791,15 @@ c_abstract_http_test_coroutine_reset_fallback(void);
 
 NO_DISCARD c_abstract_http_error_t
 c_abstract_http_test_coroutine_reset_fallback(void) {
-  co_fallback_initialized = 0;
+  if (co_fallback_initialized) {
+    pthread_key_delete(co_fallback_key);
+    co_fallback_initialized = 0;
+  }
   return C_ABSTRACT_HTTP_SUCCESS;
 }
+#else
+/** @brief Direct alias to pthread_cond_init in production builds */
+#define CO_PTHREAD_COND_INIT_MOCK pthread_cond_init
 #endif
 
 /**
@@ -839,14 +871,10 @@ static void *co_thread_func(void *arg) {
 NO_DISCARD c_abstract_http_error_t abstract_http_coroutine_init(
     struct AbstractHttpCoroutine **co, size_t stack_size,
     abstract_http_coroutine_cb cb, void *arg) {
-  struct AbstractHttpCoroutine *c;
+  struct AbstractHttpCoroutine *c = NULL;
   c_abstract_http_error_t k_rc;
-
-  (void)stack_size;
-  k_rc = init_fallback_key();
-  if (k_rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return k_rc;
-  }
+  int mutex_ok = 0;
+  int resume_cond_ok = 0;
 
   if (g_coroutine_hooks.init) {
     return g_coroutine_hooks.init(co, stack_size, cb, arg);
@@ -854,6 +882,12 @@ NO_DISCARD c_abstract_http_error_t abstract_http_coroutine_init(
 
   if (!co || !cb) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+
+  (void)stack_size;
+  k_rc = init_fallback_key();
+  if (k_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return k_rc;
   }
 
   c = (struct AbstractHttpCoroutine *)malloc(sizeof(*c));
@@ -870,12 +904,32 @@ NO_DISCARD c_abstract_http_error_t abstract_http_coroutine_init(
   c->is_exiting = 0;
   c->is_ready = 0;
 
-  pthread_mutex_init(&c->mutex, NULL);
-  pthread_cond_init(&c->cond_resume, NULL);
-  pthread_cond_init(&c->cond_yield, NULL);
+  if (pthread_mutex_init(&c->mutex, NULL) != 0) {
+    goto cleanup;
+  }
+  mutex_ok = 1;
+
+  if (CO_PTHREAD_COND_INIT_MOCK(&c->cond_resume, NULL) != 0) {
+    goto cleanup;
+  }
+  resume_cond_ok = 1;
+
+  if (CO_PTHREAD_COND_INIT_MOCK(&c->cond_yield, NULL) != 0) {
+    goto cleanup;
+  }
 
   *co = c;
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  if (resume_cond_ok) {
+    pthread_cond_destroy(&c->cond_resume);
+  }
+  if (mutex_ok) {
+    pthread_mutex_destroy(&c->mutex);
+  }
+  free(c);
+  return C_ABSTRACT_HTTP_ERR_IO;
 }
 
 NO_DISCARD c_abstract_http_error_t
@@ -1006,5 +1060,8 @@ NO_DISCARD c_abstract_http_error_t abstract_http_coroutine_is_done(
   *out_is_done = co->is_done;
   return C_ABSTRACT_HTTP_SUCCESS;
 }
+
+#undef PTHREAD_CREATE_MOCK
+#undef CO_PTHREAD_COND_INIT_MOCK
 
 #endif

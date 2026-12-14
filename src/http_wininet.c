@@ -14,7 +14,6 @@
 #include "c_abstract_http/log.h"
 #include "crypto_utils.h"
 #include <c_abstract_http/http_wininet.h>
-#include <cfs/cfs.h>
 
 #ifdef _WIN32
 #include <c_abstract_http/win_compat_sym.h>
@@ -243,7 +242,9 @@ wininet_release_tls_handles(struct HttpTransportContext *ctx) {
     ctx->ca_store = NULL;
   }
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-  if (s_mock_wininet_release_tls_fail) {
+  if (s_mock_wininet_release_tls_fail > 0 ||
+      (s_mock_wininet_release_tls_fail < 0 &&
+       ++s_mock_wininet_release_tls_fail == 0)) {
     return C_ABSTRACT_HTTP_ERR_IO;
   }
 #endif
@@ -316,7 +317,7 @@ wininet_apply_tls_materials(struct HttpTransportContext *ctx,
 
   rc = wininet_opt_strdup(&ctx->config.ca_path, config->ca_path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
   free(ctx->config.ca_buffer);
   ctx->config.ca_buffer = NULL;
@@ -324,7 +325,8 @@ wininet_apply_tls_materials(struct HttpTransportContext *ctx,
   if (config->ca_buffer && config->ca_buffer_len > 0U) {
     ctx->config.ca_buffer = (unsigned char *)malloc(config->ca_buffer_len);
     if (!ctx->config.ca_buffer) {
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
     }
     memcpy(ctx->config.ca_buffer, config->ca_buffer, config->ca_buffer_len);
     ctx->config.ca_buffer_len = config->ca_buffer_len;
@@ -332,35 +334,36 @@ wininet_apply_tls_materials(struct HttpTransportContext *ctx,
   rc = wininet_opt_strdup(&ctx->config.client_cert_path,
                           config->client_cert_path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
   rc =
       wininet_opt_strdup(&ctx->config.client_key_path, config->client_key_path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
   rc =
       wininet_opt_strdup(&ctx->config.cert_pin_sha256, config->cert_pin_sha256);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
 
   if (config->ca_path || (config->ca_buffer && config->ca_buffer_len > 0U)) {
     ctx->ca_store = CertOpenStore(CAH_CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
     if (!ctx->ca_store) {
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
     }
     if (config->ca_path) {
       unsigned char *fbuf = NULL;
       size_t flen = 0;
       rc = c_abstract_http_read_file_bytes(config->ca_path, &fbuf, &flen);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rc;
+        goto cleanup;
       }
       rc = wininet_add_ca_blob(ctx->ca_store, fbuf, flen);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
         free(fbuf);
-        return rc;
+        goto cleanup;
       }
       free(fbuf);
     }
@@ -368,7 +371,7 @@ wininet_apply_tls_materials(struct HttpTransportContext *ctx,
       rc = wininet_add_ca_blob(ctx->ca_store, config->ca_buffer,
                                config->ca_buffer_len);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rc;
+        goto cleanup;
       }
     }
   }
@@ -383,12 +386,12 @@ wininet_apply_tls_materials(struct HttpTransportContext *ctx,
     rc =
         c_abstract_http_read_file_bytes(config->client_cert_path, &cbuf, &clen);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
     rc = c_abstract_http_read_file_bytes(config->client_key_path, &kbuf, &klen);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       free(cbuf);
-      return rc;
+      goto cleanup;
     }
 
     pfx_blob.cbData = (DWORD)clen;
@@ -399,7 +402,8 @@ wininet_apply_tls_materials(struct HttpTransportContext *ctx,
       free(cbuf);
       free(kbuf);
       if (!ctx->client_cert_ctx) {
-        return C_ABSTRACT_HTTP_ERR_ACCES;
+        rc = C_ABSTRACT_HTTP_ERR_ACCES;
+        goto cleanup;
       }
     } else {
       unsigned char *cder = NULL;
@@ -411,14 +415,14 @@ wininet_apply_tls_materials(struct HttpTransportContext *ctx,
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
         free(cbuf);
         free(kbuf);
-        return rc;
+        goto cleanup;
       }
       free(cbuf);
       rc = c_abstract_http_pem_or_der_decode(kbuf, klen, &kder, &kder_len);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
         free(kbuf);
         free(cder);
-        return rc;
+        goto cleanup;
       }
       free(kbuf);
       free(kder);
@@ -426,11 +430,20 @@ wininet_apply_tls_materials(struct HttpTransportContext *ctx,
           CAH_X509_PKCS7_ENCODING, cder, (DWORD)cder_len);
       free(cder);
       if (!ctx->client_cert_ctx) {
-        return C_ABSTRACT_HTTP_ERR_ACCES;
+        rc = C_ABSTRACT_HTTP_ERR_ACCES;
+        goto cleanup;
       }
     }
   }
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup: {
+  c_abstract_http_error_t rel_rc = wininet_release_tls_handles(ctx);
+  if (rel_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return rel_rc;
+  }
+}
+  return rc;
 }
 
 /**
@@ -759,24 +772,32 @@ http_wininet_context_free(struct HttpTransportContext *ctx) {
   LOG_DEBUG("http_wininet_context_free: Entering");
   if (ctx) {
     c_abstract_http_error_t rch;
-    c_abstract_http_error_t trc;
-    InternetCloseHandle(ctx->hInternet);
-    ctx->hInternet = NULL;
+    c_abstract_http_error_t trc = C_ABSTRACT_HTTP_SUCCESS;
+    if (ctx->hInternet) {
+      InternetCloseHandle(ctx->hInternet);
+      ctx->hInternet = NULL;
+    }
     free(ctx->proxy_username);
     ctx->proxy_username = NULL;
     free(ctx->proxy_password);
     ctx->proxy_password = NULL;
     rch = http_config_free(&ctx->config);
     if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-      free(ctx);
-      return rch;
+      goto release_wininet_tls;
     }
+  release_wininet_tls:;
     trc = wininet_release_tls_handles(ctx);
     if (trc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(ctx);
+      goto finish_wininet_free;
+    }
+  finish_wininet_free:;
+    free(ctx);
+    if (rch != C_ABSTRACT_HTTP_SUCCESS) {
+      return rch;
+    }
+    if (trc != C_ABSTRACT_HTTP_SUCCESS) {
       return trc;
     }
-    free(ctx);
   }
   LOG_DEBUG("http_wininet_context_free: Exiting");
   return C_ABSTRACT_HTTP_SUCCESS;
@@ -940,6 +961,33 @@ NO_DISCARD c_abstract_http_error_t http_wininet_config_apply(
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
+/**
+ * @brief Free a partially constructed `HttpResponse` on error and percolate
+ * status.
+ * @param res In/out response pointer (cleared to NULL).
+ * @param orig_rc Primary error code preserved when `http_response_free`
+ * succeeds.
+ * @return `http_response_free` error if non-zero, otherwise @p orig_rc.
+ */
+NO_DISCARD static c_abstract_http_error_t
+wininet_cleanup_failed_res(struct HttpResponse **res,
+                           c_abstract_http_error_t orig_rc) {
+  struct HttpResponse *tmp;
+  c_abstract_http_error_t fr_rc;
+  if (!*res) {
+    return orig_rc;
+  }
+  tmp = *res;
+  *res = NULL;
+  fr_rc = http_response_free(tmp);
+  if (fr_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    free(tmp);
+    return fr_rc;
+  }
+  free(tmp);
+  return orig_rc;
+}
+
 /* Send an HTTP request synchronously using WinInet. */
 NO_DISCARD c_abstract_http_error_t
 http_wininet_send(struct HttpTransportContext *ctx,
@@ -966,7 +1014,12 @@ http_wininet_send(struct HttpTransportContext *ctx,
 
   LOG_DEBUG("http_wininet_send: Entering");
 
-  if (!ctx || !ctx->hInternet || !req || !res || !req->url) {
+  if (!ctx || !req || !res) {
+    LOG_DEBUG("http_wininet_send: Error EINVAL");
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  *res = NULL;
+  if (!ctx->hInternet || !req->url) {
     LOG_DEBUG("http_wininet_send: Error EINVAL");
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
@@ -1215,26 +1268,29 @@ http_wininet_send(struct HttpTransportContext *ctx,
         }
         {
           char *eq = strchr(cbuf, '=');
-          const char *name = cbuf;
-          const char *val = eq + 1;
-          char *semi = strchr(val, ';');
-          *eq = '\0';
-          if (semi) {
-            *semi = '\0';
-          }
+          if (eq) {
+            const char *name = cbuf;
+            const char *val = eq + 1;
+            char *semi = strchr(val, ';');
+            *eq = '\0';
+            if (semi) {
+              *semi = '\0';
+            }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-          if (g_mock_wininet_cookie_set_fail) {
-            LOG_DEBUG("http_wininet_send: mock http_cookie_jar_set failure");
-          } else
+            if (g_mock_wininet_cookie_set_fail) {
+              LOG_DEBUG("http_wininet_send: mock http_cookie_jar_set failure");
+            } else
 #endif
-          {
-            rc = http_cookie_jar_set(ctx->cookie_jar, name, val);
-            if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-              LOG_DEBUG("http_wininet_send: http_cookie_jar_set failed with %d",
-                        (int)rc);
-              free(pwszCookie);
-              goto cleanup;
+            {
+              rc = http_cookie_jar_set(ctx->cookie_jar, name, val);
+              if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+                LOG_DEBUG(
+                    "http_wininet_send: http_cookie_jar_set failed with %d",
+                    (int)rc);
+                free(pwszCookie);
+                goto cleanup;
+              }
             }
           }
         }
@@ -1277,13 +1333,16 @@ http_wininet_send(struct HttpTransportContext *ctx,
         goto cleanup;
       }
     } else {
-      char *new_buf = (char *)realloc(bodyBuf, bodySize + bytesRead + 1);
+      char *new_buf;
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-      if (g_mock_wininet_body_realloc_fail) {
-        free(new_buf);
+      if (g_mock_wininet_body_realloc_fail > 0 &&
+          --g_mock_wininet_body_realloc_fail == 0) {
         new_buf = NULL;
-      }
+      } else
 #endif
+      {
+        new_buf = (char *)realloc(bodyBuf, bodySize + bytesRead + 1);
+      }
       if (!new_buf) {
         LOG_DEBUG("http_wininet_send: Error ENOMEM reallocating body");
         rc = C_ABSTRACT_HTTP_ERR_NOMEM;
@@ -1332,61 +1391,40 @@ http_wininet_send(struct HttpTransportContext *ctx,
   bodyBuf = NULL;
 
 cleanup: {
-  c_abstract_http_error_t close_req_rc;
-  c_abstract_http_error_t close_conn_rc;
-  close_req_rc = safe_close_handle(&hRequest);
-  if (close_req_rc != C_ABSTRACT_HTTP_SUCCESS) {
-    close_conn_rc = safe_close_handle(&hConnect);
-    if (close_conn_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(bodyBuf);
-      free(readChunk);
-      free(wUrl);
-      free(wHost);
-      free(wPath);
-      free(wHeaders);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rc;
-      }
-      return close_conn_rc;
+  c_abstract_http_error_t saved_rc = rc;
+
+  rc = safe_close_handle(&hRequest);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    if (saved_rc == C_ABSTRACT_HTTP_SUCCESS) {
+      saved_rc = rc;
     }
-    free(bodyBuf);
-    free(readChunk);
-    free(wUrl);
-    free(wHost);
-    free(wPath);
-    free(wHeaders);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
-    }
-    return close_req_rc;
+    goto close_wininet_conn;
   }
-  close_conn_rc = safe_close_handle(&hConnect);
-  if (close_conn_rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(bodyBuf);
-    free(readChunk);
-    free(wUrl);
-    free(wHost);
-    free(wPath);
-    free(wHeaders);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+close_wininet_conn:;
+  rc = safe_close_handle(&hConnect);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    if (saved_rc == C_ABSTRACT_HTTP_SUCCESS) {
+      saved_rc = rc;
     }
-    return close_conn_rc;
+    goto free_wininet_bufs;
   }
-}
+free_wininet_bufs:;
+  if (saved_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    rc = saved_rc;
+  }
   free(bodyBuf);
   free(readChunk);
   free(wUrl);
   free(wHost);
   free(wPath);
   free(wHeaders);
-
-  if (rc == C_ABSTRACT_HTTP_SUCCESS) {
-    LOG_DEBUG("http_wininet_send: Success");
-  } else {
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     LOG_DEBUG("http_wininet_send: Error returning %d", (int)rc);
+    return wininet_cleanup_failed_res(res, rc);
   }
-  return rc;
+}
+  LOG_DEBUG("http_wininet_send: Success");
+  return C_ABSTRACT_HTTP_SUCCESS;
 }
 
 /** @brief Per-slot state for asynchronous `InternetSetStatusCallbackW` dispatch
@@ -1596,7 +1634,7 @@ static void wininet_status_callback(HINTERNET hInternet,
 NO_DISCARD static c_abstract_http_error_t wininet_submit_async_slot(
     struct HttpTransportContext *ctx, struct ModalityEventLoop *loop,
     const struct HttpRequest *req, struct HttpFuture *future) {
-  struct WinInetAsyncSlot *slot;
+  struct WinInetAsyncSlot *slot = NULL;
   URL_COMPONENTSW urlComp;
   wchar_t *wUrl = NULL;
   wchar_t *wHost = NULL;
@@ -1605,19 +1643,18 @@ NO_DISCARD static c_abstract_http_error_t wininet_submit_async_slot(
   DWORD dwFlags =
       INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | ctx->security_flags;
   size_t wLen = 0;
-  size_t cap;
-  c_abstract_http_error_t rc;
+  size_t cap = 0;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   if (!req || !req->url) {
-    future->response = NULL;
-    future->error_code = C_ABSTRACT_HTTP_ERR_INVAL;
-    future->is_ready = 1;
-    return C_ABSTRACT_HTTP_ERR_INVAL;
+    rc = C_ABSTRACT_HTTP_ERR_INVAL;
+    goto cleanup;
   }
 
   slot = (struct WinInetAsyncSlot *)calloc(1, sizeof(*slot));
   if (!slot) {
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
   slot->ctx = ctx;
   slot->loop = loop;
@@ -1628,31 +1665,24 @@ NO_DISCARD static c_abstract_http_error_t wininet_submit_async_slot(
       InternetOpenW(L"c_abstract_http/WinInet", INTERNET_OPEN_TYPE_PRECONFIG,
                     NULL, NULL, INTERNET_FLAG_ASYNC);
   if (!slot->hAsyncRoot) {
-    free(slot);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
   if (InternetSetStatusCallbackW(slot->hAsyncRoot, wininet_status_callback) ==
       INTERNET_INVALID_STATUS_CALLBACK) {
-    InternetCloseHandle(slot->hAsyncRoot);
-    free(slot);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
 
   cap = strlen(req->url) + 1;
   wUrl = (wchar_t *)malloc(cap * sizeof(wchar_t));
   if (!wUrl) {
-    InternetSetStatusCallbackW(slot->hAsyncRoot, NULL);
-    InternetCloseHandle(slot->hAsyncRoot);
-    free(slot);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
   rc = ascii_to_wide(req->url, wUrl, cap, &wLen);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(wUrl);
-    InternetSetStatusCallbackW(slot->hAsyncRoot, NULL);
-    InternetCloseHandle(slot->hAsyncRoot);
-    free(slot);
-    return rc;
+    goto cleanup;
   }
 
   memset(&urlComp, 0, sizeof(urlComp));
@@ -1660,13 +1690,8 @@ NO_DISCARD static c_abstract_http_error_t wininet_submit_async_slot(
   wHost = (wchar_t *)calloc(wLen + 1, sizeof(wchar_t));
   wPath = (wchar_t *)calloc(wLen + 1, sizeof(wchar_t));
   if (!wHost || !wPath) {
-    free(wUrl);
-    free(wHost);
-    free(wPath);
-    InternetSetStatusCallbackW(slot->hAsyncRoot, NULL);
-    InternetCloseHandle(slot->hAsyncRoot);
-    free(slot);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
   urlComp.lpszHostName = wHost;
   urlComp.dwHostNameLength = (DWORD)wLen + 1;
@@ -1674,13 +1699,8 @@ NO_DISCARD static c_abstract_http_error_t wininet_submit_async_slot(
   urlComp.dwUrlPathLength = (DWORD)wLen + 1;
 
   if (!InternetCrackUrlW(wUrl, (DWORD)wcslen(wUrl), 0, &urlComp)) {
-    free(wUrl);
-    free(wHost);
-    free(wPath);
-    InternetSetStatusCallbackW(slot->hAsyncRoot, NULL);
-    InternetCloseHandle(slot->hAsyncRoot);
-    free(slot);
-    return C_ABSTRACT_HTTP_ERR_INVAL;
+    rc = C_ABSTRACT_HTTP_ERR_INVAL;
+    goto cleanup;
   }
 
   if (urlComp.nScheme == INTERNET_SCHEME_HTTPS) {
@@ -1718,39 +1738,25 @@ NO_DISCARD static c_abstract_http_error_t wininet_submit_async_slot(
                                     INTERNET_SERVICE_HTTP, 0, (DWORD_PTR)slot);
   rc = method_to_wide(req->method, &wmethod);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(wUrl);
-    free(wHost);
-    free(wPath);
-    if (slot->hConnect) {
-      InternetCloseHandle(slot->hConnect);
-    }
-    InternetSetStatusCallbackW(slot->hAsyncRoot, NULL);
-    InternetCloseHandle(slot->hAsyncRoot);
-    free(slot);
-    return rc;
+    goto cleanup;
   }
   if (!slot->hConnect) {
-    free(wUrl);
-    free(wHost);
-    free(wPath);
-    InternetSetStatusCallbackW(slot->hAsyncRoot, NULL);
-    InternetCloseHandle(slot->hAsyncRoot);
-    free(slot);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
 
   slot->hRequest =
       HttpOpenRequestW(slot->hConnect, wmethod, urlComp.lpszUrlPath, NULL, NULL,
                        NULL, dwFlags, (DWORD_PTR)slot);
   free(wUrl);
+  wUrl = NULL;
   free(wHost);
+  wHost = NULL;
   free(wPath);
+  wPath = NULL;
   if (!slot->hRequest) {
-    InternetCloseHandle(slot->hConnect);
-    InternetSetStatusCallbackW(slot->hAsyncRoot, NULL);
-    InternetCloseHandle(slot->hAsyncRoot);
-    free(slot);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
   if (ctx->config.version_mask & HTTP_VERSION_2) {
     DWORD h2 = HTTP_PROTOCOL_FLAG_HTTP2;
@@ -1767,24 +1773,15 @@ NO_DISCARD static c_abstract_http_error_t wininet_submit_async_slot(
       if (!InternetSetOption(
               slot->hRequest, INTERNET_OPTION_CLIENT_CERT_CONTEXT,
               ctx->client_cert_ctx, (DWORD)sizeof(CAH_CERT_CONTEXT))) {
-        InternetCloseHandle(slot->hRequest);
-        InternetCloseHandle(slot->hConnect);
-        InternetSetStatusCallbackW(slot->hAsyncRoot, NULL);
-        InternetCloseHandle(slot->hAsyncRoot);
-        free(slot);
-        return C_ABSTRACT_HTTP_ERR_ACCES;
+        rc = C_ABSTRACT_HTTP_ERR_ACCES;
+        goto cleanup;
       }
     }
   }
 
   rc = headers_to_wide_block(&req->headers, &slot->wHeaders);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    InternetCloseHandle(slot->hRequest);
-    InternetCloseHandle(slot->hConnect);
-    InternetSetStatusCallbackW(slot->hAsyncRoot, NULL);
-    InternetCloseHandle(slot->hAsyncRoot);
-    free(slot);
-    return rc;
+    goto cleanup;
   }
   if (slot->wHeaders) {
     HttpAddRequestHeadersW(slot->hRequest, slot->wHeaders, (DWORD)-1L,
@@ -1800,6 +1797,31 @@ NO_DISCARD static c_abstract_http_error_t wininet_submit_async_slot(
     return wininet_async_finish_slot(slot, C_ABSTRACT_HTTP_ERR_IO);
   }
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  free(wUrl);
+  free(wHost);
+  free(wPath);
+  if (slot) {
+    free(slot->wHeaders);
+    if (slot->hAsyncRoot) {
+      InternetSetStatusCallbackW(slot->hAsyncRoot, NULL);
+    }
+    if (slot->hRequest) {
+      InternetCloseHandle(slot->hRequest);
+    }
+    if (slot->hConnect) {
+      InternetCloseHandle(slot->hConnect);
+    }
+    if (slot->hAsyncRoot) {
+      InternetCloseHandle(slot->hAsyncRoot);
+    }
+    free(slot);
+  }
+  future->response = NULL;
+  future->error_code = (int)rc;
+  future->is_ready = 1;
+  return rc;
 }
 
 /* Asynchronous multi-request dispatcher via InternetSetStatusCallbackW +

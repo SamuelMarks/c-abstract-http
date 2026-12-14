@@ -1648,6 +1648,155 @@ TEST test_event_loop_time_fail_percolation(void) {
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(loop));
   PASS();
 }
+
+/**
+ * @brief Read one byte and increment counter in FD rollback regression test.
+ * @param loop Event loop instance.
+ * @param fd Ready file descriptor.
+ * @param events Triggered event mask.
+ * @param user_data Pointer to integer hit counter.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
+NO_DISCARD static c_abstract_http_error_t
+rollback_fd_cb(struct ModalityEventLoop *loop, int fd, int events,
+               void *user_data) {
+  int *seen = (int *)user_data;
+  char b = 0;
+  (void)loop;
+  (void)events;
+  if (read(fd, &b, 1) < 0) {
+  }
+  if (seen) {
+    (*seen)++;
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
+/**
+ * @brief Increment counter in timer heap rollback regression test.
+ * @param loop Event loop instance.
+ * @param timer_id Fired timer ID.
+ * @param user_data Pointer to integer hit counter.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
+NO_DISCARD static c_abstract_http_error_t
+rollback_timer_cb(struct ModalityEventLoop *loop, int timer_id,
+                  void *user_data) {
+  int *hits = (int *)user_data;
+  (void)loop;
+  (void)timer_id;
+  if (hits) {
+    (*hits)++;
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
+TEST test_event_loop_fd_and_timer_rollback(void) {
+  struct ModalityEventLoop *loop = NULL;
+  struct ModalityEventLoop *tloop = NULL;
+  int pfd[2] = {-1, -1};
+  int fd_seen = 0;
+  int timer_hits = 0;
+  int tid1 = 0;
+  int tid2 = 0;
+  int tid3 = 0;
+  int sentinel_id = -77;
+  int next_id = 0;
+
+  ASSERT_EQ(0, pipe(pfd));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_init(&loop));
+
+  /* 1. add_fd generic op-8 rollback allows immediate re-add of same fd */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_loop_op_fail(8, 0));
+  ASSERT_EQ(
+      C_ABSTRACT_HTTP_ERR_IO,
+      http_loop_add_fd(loop, pfd[0], HTTP_LOOP_READ, rollback_fd_cb, &fd_seen));
+  ASSERT_EQ(
+      C_ABSTRACT_HTTP_SUCCESS,
+      http_loop_add_fd(loop, pfd[0], HTTP_LOOP_READ, rollback_fd_cb, &fd_seen));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_remove_fd(loop, pfd[0]));
+
+#if defined(__linux__) || (defined(__APPLE__) && defined(__MACH__)) ||         \
+    defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) ||     \
+    defined(__DragonFly__)
+  /* 2. Native mux sync failure in add_fd rolls back active slot */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_loop_op_fail(9, 0));
+  ASSERT_EQ(
+      C_ABSTRACT_HTTP_ERR_IO,
+      http_loop_add_fd(loop, pfd[0], HTTP_LOOP_READ, rollback_fd_cb, &fd_seen));
+  ASSERT_EQ(
+      C_ABSTRACT_HTTP_SUCCESS,
+      http_loop_add_fd(loop, pfd[0], HTTP_LOOP_READ, rollback_fd_cb, &fd_seen));
+
+  /* 3. Native mux sync failure in mod_fd restores previous watched events */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_loop_op_fail(9, 0));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_loop_mod_fd(loop, pfd[0], 0));
+  ASSERT_EQ(1, write(pfd[1], "k", 1));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_tick(loop));
+  ASSERT_EQ(1, fd_seen);
+
+  /* Native mux sync failure in remove_fd percolates error */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_loop_op_fail(9, 0));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_loop_remove_fd(loop, pfd[0]));
+#endif
+
+  close(pfd[0]);
+  close(pfd[1]);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(loop));
+
+  /* 4. add_timer partial-swap rollback preserves heap, out_timer_id, next_id */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_init(&tloop));
+  ASSERT_EQ(
+      C_ABSTRACT_HTTP_SUCCESS,
+      http_loop_add_timer(tloop, -300, rollback_timer_cb, &timer_hits, &tid1));
+  ASSERT_EQ(
+      C_ABSTRACT_HTTP_SUCCESS,
+      http_loop_add_timer(tloop, -200, rollback_timer_cb, &timer_hits, &tid2));
+  ASSERT_EQ(
+      C_ABSTRACT_HTTP_SUCCESS,
+      http_loop_add_timer(tloop, -100, rollback_timer_cb, &timer_hits, &tid3));
+
+  g_mock_timer_heap_swap_fail = 2;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM,
+            http_loop_add_timer(tloop, -500, rollback_timer_cb, &timer_hits,
+                                &sentinel_id));
+  g_mock_timer_heap_swap_fail = 0;
+  ASSERT_EQ(-77, sentinel_id);
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            http_loop_add_timer(tloop, -50, rollback_timer_cb, &timer_hits,
+                                &next_id));
+  ASSERT_EQ(tid3 + 1, next_id);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_tick(tloop));
+  ASSERT_EQ(4, timer_hits);
+
+  /* 5. process_timers heap_down failure restores root timer and count */
+  timer_hits = 0;
+  ASSERT_EQ(
+      C_ABSTRACT_HTTP_SUCCESS,
+      http_loop_add_timer(tloop, -30, rollback_timer_cb, &timer_hits, &tid1));
+  ASSERT_EQ(
+      C_ABSTRACT_HTTP_SUCCESS,
+      http_loop_add_timer(tloop, -20, rollback_timer_cb, &timer_hits, &tid2));
+  ASSERT_EQ(
+      C_ABSTRACT_HTTP_SUCCESS,
+      http_loop_add_timer(tloop, -10, rollback_timer_cb, &timer_hits, &tid3));
+
+  g_mock_timer_heap_swap_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, http_loop_tick(tloop));
+  g_mock_timer_heap_swap_fail = 0;
+  ASSERT_EQ(0, timer_hits);
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_tick(tloop));
+  ASSERT_EQ(3, timer_hits);
+
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(tloop));
+  PASS();
+}
 #endif
 
 SUITE(event_loop_suite) {
@@ -1691,6 +1840,7 @@ SUITE(event_loop_suite) {
 #if defined(C_ABSTRACT_HTTP_TEST_OOM) && defined(CAH_TEST_POSIX_PIPE)
   RUN_TEST(test_event_loop_pipe_fail);
   RUN_TEST(test_event_loop_time_fail_percolation);
+  RUN_TEST(test_event_loop_fd_and_timer_rollback);
 #endif
 }
 

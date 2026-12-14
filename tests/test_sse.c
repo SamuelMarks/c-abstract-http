@@ -1586,7 +1586,7 @@ TEST test_sse_free_helper(void) {
   g_mock_cond_free_fail = 1;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, c_abstract_http_sse_free(&req));
   g_mock_cond_free_fail = 0;
-  ASSERT(req.sse_ctx != NULL);
+  ASSERT_EQ(NULL, req.sse_ctx);
 #endif
 
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_sse_free(&req));
@@ -2132,6 +2132,7 @@ struct sse_ext_timer_capture {
 static struct sse_ext_timer_capture g_sse_ext_cap = {0, NULL, NULL};
 static int g_sse_ext_timer_fail_after = -1;
 static int g_sse_ext_cancel_fail = 0;
+static int g_sse_ext_cancel_cnt = 0;
 
 NO_DISCARD static c_abstract_http_error_t
 sse_ext_add_timer_hook(void *ctx, long ms, http_timer_cb cb, void *ud,
@@ -2152,6 +2153,7 @@ NO_DISCARD static c_abstract_http_error_t sse_ext_cancel_timer_hook(void *ctx,
                                                                     int id) {
   (void)ctx;
   (void)id;
+  g_sse_ext_cancel_cnt++;
   if (g_sse_ext_cancel_fail) {
     return C_ABSTRACT_HTTP_ERR_IO;
   }
@@ -2726,7 +2728,194 @@ TEST test_sse_reconnect_time_fail(void) {
 }
 #endif
 
+static int g_sse_null_res_calls = 0;
+
+NO_DISCARD static c_abstract_http_error_t
+test_sse_mock_send_null_res_counted(struct HttpTransportContext *ctx,
+                                    const struct HttpRequest *req,
+                                    struct HttpResponse **res_out) {
+  (void)ctx;
+  (void)req;
+  g_sse_null_res_calls++;
+  *res_out = NULL;
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
+TEST test_sse_cleanup_audit_regressions(void) {
+  struct HttpClient client;
+  struct HttpRequest req;
+  struct test_sse_ctx tctx;
+
+  /* 1. sse_sync_read_loop with NULL *res and retry_count = 1 terminates cleanly
+   */
+  memset(&client, 0, sizeof(client));
+  memset(&tctx, 0, sizeof(tctx));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+  client.send = test_sse_mock_send_null_res_counted;
+  client.config.retry_count = 1;
+  g_sse_null_res_calls = 0;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_sse_sync_read_loop(&client, &req, test_sse_on_event,
+                                               test_sse_on_error,
+                                               test_sse_on_close, &tctx, NULL));
+  ASSERT_EQ(1, g_sse_null_res_calls);
+  ASSERT_EQ(1, tctx.close_called);
+  ASSERT_EQ(0, tctx.error_code);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+  /* 2. sse_parser_init mid-init OOM zeroes ctx so no dangling pointers remain
+   */
+  {
+    struct sse_parser_ctx p;
+    struct c_abstract_http_sse_config scfg;
+    int step;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.last_event_id = "ev-seed";
+    for (step = 0; step < 4; ++step) {
+      memset(&p, 0x5A, sizeof(p));
+      g_mock_alloc_fail = 1;
+      g_mock_alloc_count = step;
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM,
+                sse_parser_init(&p, &scfg, NULL, NULL, NULL, NULL));
+      g_mock_alloc_fail = 0;
+      g_mock_alloc_count = 0;
+      ASSERT_EQ(NULL, p.line_buffer);
+      ASSERT_EQ(NULL, p.current_data);
+      ASSERT_EQ(NULL, p.current_event);
+      ASSERT_EQ(NULL, p.last_event_id);
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, sse_parser_destroy(&p));
+    }
+  }
+
+  /* 3. sse_free cancels timer even when http_future_free or sse_parser_destroy
+   * fails, and always frees pctx */
+  {
+    int timer_cnt = 0;
+    struct HttpLoopHooks lhooks;
+    struct HttpClient ext_cli;
+    struct sse_live_trace tr;
+
+    memset(&lhooks, 0, sizeof(lhooks));
+    memset(&ext_cli, 0, sizeof(ext_cli));
+    ext_cli.send_multi = sse_live_send_multi;
+    lhooks.external_context = &timer_cnt;
+    lhooks.add_timer = sse_ext_add_timer_hook;
+    lhooks.cancel_timer = sse_ext_cancel_timer_hook;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_loop_init_external(&ext_cli.loop, &lhooks));
+
+    memset(&tr, 0, sizeof(tr));
+    g_sse_live_tr = &tr;
+    tr.mode = 14;
+    tr.attach_future_state = 1;
+    g_sse_ext_timer_fail_after = -1;
+    g_sse_ext_cancel_fail = 0;
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+    req.on_chunk = sse_live_user_chunk_cb;
+    req.on_chunk_user_data = &tr;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_sse_async_register(&ext_cli, &req, NULL, NULL,
+                                                 NULL, &tr));
+    g_sse_ext_cancel_cnt = 0;
+    g_mock_mutex_free_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, c_abstract_http_sse_free(&req));
+    g_mock_mutex_free_fail = 0;
+    ASSERT_EQ(1, g_sse_ext_cancel_cnt);
+    ASSERT_EQ(NULL, req.sse_ctx);
+    ASSERT(req.on_chunk == sse_live_user_chunk_cb);
+
+    tr.attach_future_state = 0;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_sse_async_register(&ext_cli, &req, NULL, NULL,
+                                                 NULL, &tr));
+    g_sse_ext_cancel_cnt = 0;
+    g_mock_cond_free_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, c_abstract_http_sse_free(&req));
+    g_mock_cond_free_fail = 0;
+    ASSERT_EQ(1, g_sse_ext_cancel_cnt);
+    ASSERT_EQ(NULL, req.sse_ctx);
+    ASSERT(req.on_chunk == sse_live_user_chunk_cb);
+
+    /* start_attempt add_timer fail + response_free fail still frees future */
+    tr.mode = 11;
+    tr.attach_future_state = 1;
+    timer_cnt = 0;
+    g_sse_ext_timer_fail_after = 0;
+    g_mock_response_free_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+              c_abstract_http_sse_async_register(&ext_cli, &req, NULL, NULL,
+                                                 NULL, &tr));
+    g_mock_response_free_fail = 0;
+    g_sse_ext_timer_fail_after = -1;
+    tr.attach_future_state = 0;
+    ASSERT_EQ(NULL, req.sse_ctx);
+    ASSERT(req.on_chunk == sse_live_user_chunk_cb);
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(ext_cli.loop));
+
+    /* 4. poll_timer_cb unhooks req.on_chunk when sse_free_owned_response fails
+     */
+    memset(&client, 0, sizeof(client));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_client_init(&client));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_init(&client.loop));
+    client.send_multi = sse_live_send_multi;
+
+    memset(&tr, 0, sizeof(tr));
+    g_sse_live_tr = &tr;
+    tr.mode = 13;
+    tr.attach_future_state = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+    req.on_chunk = sse_live_user_chunk_cb;
+    req.on_chunk_user_data = &tr;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_sse_async_register(&client, &req, NULL, NULL,
+                                                 NULL, &tr));
+    g_mock_mutex_free_fail = 1;
+    g_mock_response_free_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_loop_run(client.loop));
+    g_mock_response_free_fail = 0;
+    g_mock_mutex_free_fail = 0;
+    tr.attach_future_state = 0;
+    ASSERT(req.on_chunk == sse_live_user_chunk_cb);
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_sse_free(&req));
+
+    tr.mode = 99;
+    tr.call_idx = 2;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_sse_async_register(
+                  &client, &req, sse_live_on_event, NULL, NULL, &tr));
+    g_mock_response_free_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_loop_run(client.loop));
+    g_mock_response_free_fail = 0;
+    ASSERT(req.on_chunk == sse_live_user_chunk_cb);
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_sse_free(&req));
+
+    tr.mode = 12;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_sse_async_register(&client, &req, NULL, NULL,
+                                                 NULL, &tr));
+    g_mock_response_free_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_loop_run(client.loop));
+    g_mock_response_free_fail = 0;
+    ASSERT(req.on_chunk == sse_live_user_chunk_cb);
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_sse_free(&req));
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(client.loop));
+    client.loop = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_client_free(&client));
+    g_sse_live_tr = NULL;
+  }
+#endif
+
+  PASS();
+}
+
 SUITE(sse_suite) {
+  RUN_TEST(test_sse_cleanup_audit_regressions);
   RUN_TEST(test_sse_incremental_on_chunk_and_async_loop);
   RUN_TEST(test_sse_id_embedded_nul);
   RUN_TEST(test_sse_auto_reconnect);

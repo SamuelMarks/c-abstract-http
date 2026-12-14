@@ -475,48 +475,46 @@ pq_serialize_request(const struct HttpTransportContext *ctx,
                      const char *host, const char *path,
                      struct pq_h3_buf *out_stream) {
   struct pq_h3_buf hdr_payload;
-  struct pq_h3_buf body_payload;
+  struct pq_h3_buf cbuf;
+  char *auth_hdr = NULL;
+  char clen_buf[32];
+  char nul = '\0';
   const char *method_s = NULL;
   uint8_t prefix[2];
   size_t i;
   int has_ua = 0;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   memset(&hdr_payload, 0, sizeof(hdr_payload));
-  memset(&body_payload, 0, sizeof(body_payload));
+  memset(&cbuf, 0, sizeof(cbuf));
 
   rc = pq_method_str(req->method, &method_s);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
 
   prefix[0] = 0x00;
   prefix[1] = 0x00;
   rc = pq_buf_append(&hdr_payload, prefix, 2);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
 
   rc = pq_write_qpack_field(&hdr_payload, ":method", method_s);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = pq_write_qpack_field(&hdr_payload, ":scheme", scheme);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = pq_write_qpack_field(&hdr_payload, ":authority", host);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = pq_write_qpack_field(&hdr_payload, ":path", path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
 
   for (i = 0; i < req->headers.count; ++i) {
@@ -526,8 +524,7 @@ pq_serialize_request(const struct HttpTransportContext *ctx,
     rc = pq_write_qpack_field(&hdr_payload, req->headers.headers[i].key,
                               req->headers.headers[i].value);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -535,128 +532,102 @@ pq_serialize_request(const struct HttpTransportContext *ctx,
     rc = pq_write_qpack_field(&hdr_payload, "user-agent",
                               ctx->config.user_agent);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
   }
-  {
-    char clen_buf[32];
-    if (math_c_abstract_http_format_clen(req, clen_buf)) {
-      rc = pq_write_qpack_field(&hdr_payload, "content-length", clen_buf);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(hdr_payload.data);
-        return rc;
-      }
+  if (math_c_abstract_http_format_clen(req, clen_buf)) {
+    rc = pq_write_qpack_field(&hdr_payload, "content-length", clen_buf);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup;
     }
   }
 
   if (ctx->proxy_host) {
     rc = pq_write_qpack_field(&hdr_payload, "x-masque-target", host);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
     if (ctx->config.proxy_username) {
-      char *auth_hdr = NULL;
       rc = pq_build_proxy_auth(ctx->config.proxy_username,
                                ctx->config.proxy_password, &auth_hdr);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
       rc = pq_write_qpack_field(&hdr_payload, "proxy-authorization", auth_hdr);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(auth_hdr);
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
-      free(auth_hdr);
     }
   }
 
   if (ctx->config.cookie_jar && ctx->config.cookie_jar->count > 0) {
-    struct pq_h3_buf cbuf;
-    char nul = '\0';
-    memset(&cbuf, 0, sizeof(cbuf));
     for (i = 0; i < ctx->config.cookie_jar->count; ++i) {
       if (i > 0) {
         rc = pq_buf_append(&cbuf, "; ", 2);
         if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-          free(cbuf.data);
-          free(hdr_payload.data);
-          return rc;
+          goto cleanup;
         }
       }
       rc = pq_buf_append(&cbuf, ctx->config.cookie_jar->cookies[i].name,
                          strlen(ctx->config.cookie_jar->cookies[i].name));
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(cbuf.data);
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
       rc = pq_buf_append(&cbuf, "=", 1);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(cbuf.data);
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
       rc = pq_buf_append(&cbuf, ctx->config.cookie_jar->cookies[i].value,
                          strlen(ctx->config.cookie_jar->cookies[i].value));
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(cbuf.data);
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
     }
     rc = pq_buf_append(&cbuf, &nul, 1);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(cbuf.data);
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
     rc = pq_write_qpack_field(&hdr_payload, "cookie", (const char *)cbuf.data);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(cbuf.data);
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
-    free(cbuf.data);
   }
 
   /* Emit HEADERS frame (0x01) */
   rc = pq_write_varint(out_stream, 0x01U);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = pq_write_varint(out_stream, hdr_payload.len);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = pq_buf_append(out_stream, hdr_payload.data, hdr_payload.len);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
-  free(hdr_payload.data);
 
   if (!req->read_chunk && req->body && req->body_len > 0) {
     rc = pq_write_varint(out_stream, 0x00U);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
     rc = pq_write_varint(out_stream, req->body_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
     rc = pq_buf_append(out_stream, req->body, req->body_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
   }
-  (void)body_payload;
-  return C_ABSTRACT_HTTP_SUCCESS;
+  rc = C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  free(auth_hdr);
+  free(cbuf.data);
+  free(hdr_payload.data);
+  return rc;
 }
 
 /**
@@ -981,10 +952,11 @@ http_picoquic_context_free(struct HttpTransportContext *ctx) {
   free(ctx->proxy_host);
   ctx->proxy_host = NULL;
   rch = http_config_free(&ctx->config);
-  free(ctx);
   if (rch != C_ABSTRACT_HTTP_SUCCESS) {
+    free(ctx);
     return rch;
   }
+  free(ctx);
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -1221,6 +1193,8 @@ pq_fallback_tcp(const struct HttpConfig *cfg, const struct HttpRequest *eff_req,
   return pq_raw_ctx_cleanup(raw_ctx, res, C_ABSTRACT_HTTP_SUCCESS);
 }
 
+#if defined(C_ABSTRACT_HTTP_TEST_OOM) &&                                       \
+    !defined(C_ABSTRACT_HTTP_HAVE_REAL_PICOQUIC)
 /**
  * @brief Convert a 16-bit port from host byte order to network byte order.
  * @param hostshort Port in host byte order.
@@ -1233,6 +1207,7 @@ static unsigned short math_pq_htons(unsigned short hostshort) {
   p[1] = (unsigned char)(hostshort & 0xFFU);
   return out;
 }
+#endif
 
 /**
  * @brief Submit serialized HTTP/3 HEADERS and incremental `read_chunk` DATA
@@ -1304,225 +1279,171 @@ pq_send_quic_once(struct HttpTransportContext *ctx,
   const char *conn_host;
   struct pq_h3_buf tx_stream;
   struct pq_stream_state st;
+#if defined(C_ABSTRACT_HTTP_TEST_OOM) &&                                       \
+    !defined(C_ABSTRACT_HTTP_HAVE_REAL_PICOQUIC)
   struct sockaddr_in server_address;
+#else
+  struct addrinfo hints;
+  struct addrinfo *ai = NULL;
+  struct sockaddr_storage local_ss;
+  socklen_t local_len = (socklen_t)sizeof(local_ss);
+  char port_str[16];
+  int sfd = -1;
+  uint64_t now_us;
+  uint64_t deadline_us;
+#endif
   picoquic_cnx_t *cnx = NULL;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+
+  memset(&tx_stream, 0, sizeof(tx_stream));
+  memset(&st, 0, sizeof(st));
 
   rc = pq_parse_url(req->url, &scheme, &host, &port, &path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
   rc = c_abstract_http_h3_verify_peer_tls(&ctx->config, scheme, host);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(scheme);
-    free(host);
-    free(path);
-    return rc;
+    goto cleanup;
   }
 
-  memset(&tx_stream, 0, sizeof(tx_stream));
   rc = pq_serialize_request(ctx, req, scheme, host, path, &tx_stream);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(scheme);
-    free(path);
-    free(host);
-    free(tx_stream.data);
-    return rc;
+    goto cleanup;
   }
-  free(scheme);
-  free(path);
 
   *res = (struct HttpResponse *)calloc(1, sizeof(**res));
   if (!*res) {
-    free(host);
-    free(tx_stream.data);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   if (g_mock_picoquic_response_init_fail) {
     free(*res);
     *res = NULL;
-    free(host);
-    free(tx_stream.data);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 #endif
   rc = http_response_init(*res);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     free(*res);
     *res = NULL;
-    free(host);
-    free(tx_stream.data);
-    return rc;
+    goto cleanup;
   }
 
   conn_host = ctx->proxy_host ? ctx->proxy_host : host;
   conn_port = ctx->proxy_host ? ctx->proxy_port : port;
 
-  memset(&st, 0, sizeof(st));
 #if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
     defined(C_ABSTRACT_HTTP_HAVE_REAL_PICOQUIC)
-  {
-    struct addrinfo hints;
-    struct addrinfo *ai = NULL;
-    struct sockaddr_storage local_ss;
-    socklen_t local_len = (socklen_t)sizeof(local_ss);
-    char port_str[16];
-    int sfd;
-    uint64_t now_us;
-    uint64_t deadline_us;
-
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_DGRAM;
 #if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
-    sprintf_s(port_str, sizeof(port_str), "%u", (unsigned int)conn_port);
+  sprintf_s(port_str, sizeof(port_str), "%u", (unsigned int)conn_port);
 #else
-    c89stringutils_snprintf(port_str, sizeof(port_str), "%u",
-                            (unsigned int)conn_port);
+  c89stringutils_snprintf(port_str, sizeof(port_str), "%u",
+                          (unsigned int)conn_port);
 #endif
-    if (getaddrinfo(conn_host, port_str, &hints, &ai) != 0 || !ai) {
-      free(host);
-      free(tx_stream.data);
-      return pq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_HOSTUNREACH);
-    }
-    sfd = (int)socket(ai->ai_family, SOCK_DGRAM, 0);
-    if (sfd < 0) {
-      freeaddrinfo(ai);
-      free(host);
-      free(tx_stream.data);
-      return pq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_IO);
-    }
-    memset(&local_ss, 0, sizeof(local_ss));
-    local_ss.ss_family = ai->ai_family;
-    if (bind(sfd, (struct sockaddr *)&local_ss, (socklen_t)ai->ai_addrlen) !=
-            0 ||
-        getsockname(sfd, (struct sockaddr *)&local_ss, &local_len) != 0) {
-#if defined(_WIN32)
-      closesocket(sfd);
-#else
-      close(sfd);
-#endif
-      freeaddrinfo(ai);
-      free(host);
-      free(tx_stream.data);
-      return pq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_IO);
-    }
-
-    now_us = picoquic_current_time();
-    cnx = picoquic_create_client_cnx(ctx->quic, ai->ai_addr, now_us, 0,
-                                     conn_host, "h3", pq_stream_cb, &st);
-    free(host);
-    if (!cnx) {
-#if defined(_WIN32)
-      closesocket(sfd);
-#else
-      close(sfd);
-#endif
-      freeaddrinfo(ai);
-      free(tx_stream.data);
-      return pq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_CONNREFUSED);
-    }
-    if (picoquic_start_client_cnx(cnx) != 0) {
-      picoquic_delete_cnx(cnx);
-#if defined(_WIN32)
-      closesocket(sfd);
-#else
-      close(sfd);
-#endif
-      freeaddrinfo(ai);
-      free(tx_stream.data);
-      return pq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_IO);
-    }
-    rc = pq_submit_stream_frames(cnx, req, tx_stream.data, tx_stream.len);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(tx_stream.data);
-      picoquic_delete_cnx(cnx);
-#if defined(_WIN32)
-      closesocket(sfd);
-#else
-      close(sfd);
-#endif
-      freeaddrinfo(ai);
-      return pq_cleanup_failed_res(res, rc);
-    }
-    free(tx_stream.data);
-
-    deadline_us =
-        now_us +
-        ((uint64_t)(ctx->timeout_ms > 0 ? ctx->timeout_ms : 15000U) * 1000U);
-    while (!st.done && st.err == C_ABSTRACT_HTTP_SUCCESS &&
-           now_us < deadline_us) {
-      uint8_t send_buf[1536];
-      size_t send_len = 0;
-      struct sockaddr_storage peer_to;
-      struct sockaddr_storage local_from;
-      int if_idx = 0;
-      int64_t delay_us;
-      fd_set rfds;
-      struct timeval tv;
-      int sel;
-
-      memset(&peer_to, 0, sizeof(peer_to));
-      memset(&local_from, 0, sizeof(local_from));
-      now_us = picoquic_current_time();
-      while (picoquic_prepare_next_packet(
-                 ctx->quic, now_us, send_buf, sizeof(send_buf), &send_len,
-                 &peer_to, &local_from, &if_idx, NULL, NULL) == 0 &&
-             send_len > 0) {
-        long nsent = (long)sendto(sfd, (const char *)send_buf, (int)send_len, 0,
-                                  (struct sockaddr *)&peer_to,
-                                  peer_to.ss_family == AF_INET6
-                                      ? (int)sizeof(struct sockaddr_in6)
-                                      : (int)sizeof(struct sockaddr_in));
-        if (nsent < 0) {
-          LOG_DEBUG("http_picoquic_send: sendto failed");
-        }
-        send_len = 0;
-      }
-      if (st.done || st.err != C_ABSTRACT_HTTP_SUCCESS) {
-        break;
-      }
-      delay_us = picoquic_get_next_wake_delay(ctx->quic, now_us, 50000);
-      if (delay_us < 1000) {
-        delay_us = 1000;
-      }
-      FD_ZERO(&rfds);
-      FD_SET(sfd, &rfds);
-      tv.tv_sec = (long)(delay_us / 1000000);
-      tv.tv_usec = (int)(delay_us % 1000000);
-      sel = select(sfd + 1, &rfds, NULL, NULL, &tv);
-      now_us = picoquic_current_time();
-      if (sel > 0 && FD_ISSET(sfd, &rfds)) {
-        uint8_t rbuf[1536];
-        struct sockaddr_storage peer_from;
-        socklen_t from_len = (socklen_t)sizeof(peer_from);
-        long nr = (long)recvfrom(sfd, (char *)rbuf, sizeof(rbuf), 0,
-                                 (struct sockaddr *)&peer_from, &from_len);
-        if (nr > 0) {
-          int pkt_rc = picoquic_incoming_packet(
-              ctx->quic, rbuf, (size_t)nr, (struct sockaddr *)&peer_from,
-              (struct sockaddr *)&local_ss, 0, 0, now_us);
-          if (pkt_rc != 0) {
-            LOG_DEBUG("http_picoquic_send: incoming_packet returned %d",
-                      pkt_rc);
-          }
-        }
-      }
-    }
-    if (!st.done && st.err == C_ABSTRACT_HTTP_SUCCESS) {
-      st.err = C_ABSTRACT_HTTP_ERR_TIMEOUT;
-    }
-    picoquic_close(cnx, 0);
-    picoquic_delete_cnx(cnx);
-#if defined(_WIN32)
-    closesocket(sfd);
-#else
-    close(sfd);
-#endif
-    freeaddrinfo(ai);
+  if (getaddrinfo(conn_host, port_str, &hints, &ai) != 0 || !ai) {
+    rc = C_ABSTRACT_HTTP_ERR_HOSTUNREACH;
+    goto cleanup;
   }
+  sfd = (int)socket(ai->ai_family, SOCK_DGRAM, 0);
+  if (sfd < 0) {
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
+  memset(&local_ss, 0, sizeof(local_ss));
+  local_ss.ss_family = ai->ai_family;
+  if (bind(sfd, (struct sockaddr *)&local_ss, (socklen_t)ai->ai_addrlen) != 0 ||
+      getsockname(sfd, (struct sockaddr *)&local_ss, &local_len) != 0) {
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
+
+  now_us = picoquic_current_time();
+  cnx = picoquic_create_client_cnx(ctx->quic, ai->ai_addr, now_us, 0, conn_host,
+                                   "h3", pq_stream_cb, &st);
+  if (!cnx) {
+    rc = C_ABSTRACT_HTTP_ERR_CONNREFUSED;
+    goto cleanup;
+  }
+  if (picoquic_start_client_cnx(cnx) != 0) {
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
+  rc = pq_submit_stream_frames(cnx, req, tx_stream.data, tx_stream.len);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  deadline_us =
+      now_us +
+      ((uint64_t)(ctx->timeout_ms > 0 ? ctx->timeout_ms : 15000U) * 1000U);
+  while (!st.fin && st.err == C_ABSTRACT_HTTP_SUCCESS && now_us < deadline_us) {
+    uint8_t send_buf[1536];
+    size_t send_len = 0;
+    struct sockaddr_storage peer_to;
+    struct sockaddr_storage local_from;
+    int if_idx = 0;
+    int64_t delay_us;
+    fd_set rfds;
+    struct timeval tv;
+    int sel;
+
+    memset(&peer_to, 0, sizeof(peer_to));
+    memset(&local_from, 0, sizeof(local_from));
+    now_us = picoquic_current_time();
+    while (picoquic_prepare_next_packet(
+               ctx->quic, now_us, send_buf, sizeof(send_buf), &send_len,
+               &peer_to, &local_from, &if_idx, NULL, NULL) == 0 &&
+           send_len > 0) {
+      long nsent = (long)sendto(sfd, (const char *)send_buf, (int)send_len, 0,
+                                (struct sockaddr *)&peer_to,
+                                peer_to.ss_family == AF_INET6
+                                    ? (int)sizeof(struct sockaddr_in6)
+                                    : (int)sizeof(struct sockaddr_in));
+      if (nsent < 0) {
+        LOG_DEBUG("http_picoquic_send: sendto failed");
+      }
+      send_len = 0;
+    }
+    if (st.fin || st.err != C_ABSTRACT_HTTP_SUCCESS) {
+      break;
+    }
+    delay_us = picoquic_get_next_wake_delay(ctx->quic, now_us, 50000);
+    if (delay_us < 1000) {
+      delay_us = 1000;
+    }
+    FD_ZERO(&rfds);
+    FD_SET(sfd, &rfds);
+    tv.tv_sec = (long)(delay_us / 1000000);
+    tv.tv_usec = (int)(delay_us % 1000000);
+    sel = select(sfd + 1, &rfds, NULL, NULL, &tv);
+    now_us = picoquic_current_time();
+    if (sel > 0 && FD_ISSET(sfd, &rfds)) {
+      uint8_t rbuf[1536];
+      struct sockaddr_storage peer_from;
+      socklen_t from_len = (socklen_t)sizeof(peer_from);
+      long nr = (long)recvfrom(sfd, (char *)rbuf, sizeof(rbuf), 0,
+                               (struct sockaddr *)&peer_from, &from_len);
+      if (nr > 0) {
+        int pkt_rc = picoquic_incoming_packet(
+            ctx->quic, rbuf, (size_t)nr, (struct sockaddr *)&peer_from,
+            (struct sockaddr *)&local_ss, 0, 0, now_us);
+        if (pkt_rc != 0) {
+          LOG_DEBUG("http_picoquic_send: incoming_packet returned %d", pkt_rc);
+        }
+      }
+    }
+  }
+  if (!st.fin && st.err == C_ABSTRACT_HTTP_SUCCESS) {
+    st.err = C_ABSTRACT_HTTP_ERR_TIMEOUT;
+  }
+  picoquic_close(cnx, 0);
 #else
   memset(&server_address, 0, sizeof(server_address));
   server_address.sin_family = AF_INET;
@@ -1531,44 +1452,61 @@ pq_send_quic_once(struct HttpTransportContext *ctx,
   cnx =
       picoquic_create_client_cnx(ctx->quic, (struct sockaddr *)&server_address,
                                  0, 0, conn_host, "h3", pq_stream_cb, &st);
-  free(host);
   if (!cnx) {
-    free(tx_stream.data);
-    return pq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_CONNREFUSED);
+    rc = C_ABSTRACT_HTTP_ERR_CONNREFUSED;
+    goto cleanup;
   }
 
   if (picoquic_start_client_cnx(cnx) != 0) {
-    picoquic_delete_cnx(cnx);
-    free(tx_stream.data);
-    return pq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_IO);
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
 
   rc = pq_submit_stream_frames(cnx, req, tx_stream.data, tx_stream.len);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(tx_stream.data);
-    picoquic_delete_cnx(cnx);
-    return pq_cleanup_failed_res(res, rc);
+    goto cleanup;
   }
-  free(tx_stream.data);
 
   picoquic_MockDriveLoopback(cnx);
 
   picoquic_close(cnx, 0);
-  picoquic_delete_cnx(cnx);
 #endif
 
   if (st.err != C_ABSTRACT_HTTP_SUCCESS) {
-    free(st.rx.data);
-    return pq_cleanup_failed_res(res, st.err);
+    rc = st.err;
+    goto cleanup;
   }
 
   rc = pq_decode_response(ctx, req, st.rx.data, st.rx.len, *res);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(st.rx.data);
+    goto cleanup;
+  }
+
+cleanup:;
+  if (cnx) {
+    picoquic_delete_cnx(cnx);
+  }
+#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
+    defined(C_ABSTRACT_HTTP_HAVE_REAL_PICOQUIC)
+  if (sfd >= 0) {
+#if defined(_WIN32)
+    closesocket(sfd);
+#else
+    close(sfd);
+#endif
+  }
+  if (ai) {
+    freeaddrinfo(ai);
+  }
+#endif
+  free(scheme);
+  free(host);
+  free(path);
+  free(tx_stream.data);
+  free(st.rx.data);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     return pq_cleanup_failed_res(res, rc);
   }
-  free(st.rx.data);
-
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -1625,7 +1563,11 @@ http_picoquic_send(struct HttpTransportContext *ctx,
   c_abstract_http_error_t rc;
 
   cah_cppcheck_mut_ptr((void *)ctx);
-  if (!ctx || !req || !res || !ctx->is_configured || !ctx->quic) {
+  if (!ctx || !req || !res) {
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  *res = NULL;
+  if (!ctx->is_configured || !ctx->quic) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
 

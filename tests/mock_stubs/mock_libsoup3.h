@@ -43,6 +43,7 @@ typedef int gboolean;
 #define G_IO_ERROR 1
 #define G_IO_ERROR_CONNECTION_REFUSED 1
 #define G_IO_ERROR_TIMED_OUT 2
+#define G_IO_ERROR_CANCELLED 19
 #define G_URI_FLAGS_NONE 0
 #define G_PRIORITY_DEFAULT 0
 #define SOUP_MESSAGE_NO_REDIRECT (1U << 1)
@@ -105,6 +106,15 @@ struct SoupMessageHeaders {
 };
 typedef struct SoupMessageHeaders SoupMessageHeaders;
 
+/** @brief Mock GCancellable structure */
+struct GCancellable {
+  /** @brief GObject mock kind (3 = GCancellable) */
+  int obj_kind;
+  /** @brief Non-zero once g_cancellable_cancel has been called */
+  int cancelled;
+};
+typedef struct GCancellable GCancellable;
+
 /** @brief Mock SoupMessage structure */
 struct SoupMessage {
   /** @brief GObject mock kind (2 = SoupMessage) */
@@ -119,6 +129,8 @@ struct SoupMessage {
   SoupMessageHeaders resp_headers;
   /** @brief Request body bytes */
   GBytes *request_body;
+  /** @brief Attached cancellable token */
+  GCancellable *cancellable;
   /** @brief HTTP response status code */
   unsigned int status_code;
   /** @brief Message flags */
@@ -458,6 +470,20 @@ static GMainContext *g_main_context_default(void) {
   return &g_def_ctx;
 }
 
+static GCancellable *g_cancellable_new(void) {
+  GCancellable *c = (GCancellable *)calloc(1, sizeof(GCancellable));
+  if (c) {
+    c->obj_kind = 3;
+  }
+  return c;
+}
+
+static void g_cancellable_cancel(GCancellable *cancellable) {
+  if (cancellable) {
+    cancellable->cancelled = 1;
+  }
+}
+
 static void soup_session_send_and_read_async(SoupSession *session,
                                              SoupMessage *msg, int io_priority,
                                              void *cancellable,
@@ -465,9 +491,11 @@ static void soup_session_send_and_read_async(SoupSession *session,
                                              void *user_data) {
   struct mock_soup_async_item *it;
   (void)io_priority;
-  (void)cancellable;
   if (!session || session->async_count >= 32) {
     return;
+  }
+  if (msg) {
+    msg->cancellable = (GCancellable *)cancellable;
   }
   g_mock_active_soup_session = session;
   it = &session->async_items[session->async_count++];
@@ -485,7 +513,8 @@ static GBytes *soup_session_send_and_read_finish(SoupSession *session,
                                                  GAsyncResult *result,
                                                  GError **error) {
   SoupMessage *msg = (SoupMessage *)result;
-  return soup_session_send_and_read(session, msg, NULL, error);
+  return soup_session_send_and_read(session, msg, msg ? msg->cancellable : NULL,
+                                    error);
 }
 
 static gboolean g_main_context_iteration(GMainContext *context,
@@ -500,6 +529,8 @@ static gboolean g_main_context_iteration(GMainContext *context,
   }
   for (i = 0; i < s->async_count; ++i) {
     if (s->async_items[i].active == 1 && s->async_items[i].msg &&
+        !(s->async_items[i].msg->cancellable &&
+          s->async_items[i].msg->cancellable->cancelled) &&
         s->async_items[i].msg->url &&
         strstr(s->async_items[i].msg->url, "defer-once") != NULL) {
       s->async_items[i].active = 2;
@@ -533,8 +564,19 @@ static GBytes *soup_session_send_and_read(SoupSession *session,
                                           GError **error) {
   c_abstract_http_error_t rc;
   (void)session;
-  (void)cancellable;
   *error = NULL;
+  if (cancellable && ((GCancellable *)cancellable)->cancelled) {
+    *error = (GError *)calloc(1, sizeof(GError));
+    if (!*error) {
+      return NULL;
+    }
+    (*error)->domain = G_IO_ERROR;
+    (*error)->code = G_IO_ERROR_CANCELLED;
+    rc = c_abstract_http_strdup("Cancelled", &(*error)->message);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS)
+      return NULL;
+    return NULL;
+  }
   if (g_mock_libsoup3_send_fail == 1) {
     *error = (GError *)calloc(1, sizeof(GError));
     (*error)->domain = G_IO_ERROR;
@@ -640,6 +682,7 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_libsoup3_helpers(void) {
   }
   g_uri_parse(NULL, 0, NULL);
   g_uri_unref(NULL);
+  g_cancellable_cancel(NULL);
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 

@@ -267,6 +267,7 @@ NO_DISCARD static c_abstract_http_error_t timer_heap_swap(struct TimerNode *a,
  */
 NO_DISCARD static c_abstract_http_error_t
 timer_heap_up(struct ModalityEventLoop *loop, size_t idx) {
+  size_t start_idx = idx;
   c_abstract_http_error_t rc;
   while (idx > 0) {
     size_t parent = (idx - 1) / 2;
@@ -274,8 +275,18 @@ timer_heap_up(struct ModalityEventLoop *loop, size_t idx) {
       break;
     }
     rc = timer_heap_swap(&loop->timers[idx], &loop->timers[parent]);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS)
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      struct TimerNode saved = loop->timers[start_idx];
+      size_t cur = start_idx;
+      while (cur > idx) {
+        size_t p = (cur - 1) / 2;
+        struct TimerNode tmp = loop->timers[p];
+        loop->timers[p] = saved;
+        saved = tmp;
+        cur = p;
+      }
       return rc;
+    }
     idx = parent;
   }
   return C_ABSTRACT_HTTP_SUCCESS;
@@ -565,7 +576,8 @@ NO_DISCARD c_abstract_http_error_t http_loop_get_backend(
 /** @brief Initialize a new event loop instance with an explicit backend */
 NO_DISCARD c_abstract_http_error_t http_loop_init_with_backend(
     struct ModalityEventLoop **loop, enum HttpLoopBackend backend) {
-  struct ModalityEventLoop *l;
+  struct ModalityEventLoop *l = NULL;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   int resolved;
   LOG_DEBUG("http_loop_init_with_backend: Entering");
   if (!loop) {
@@ -590,6 +602,8 @@ NO_DISCARD c_abstract_http_error_t http_loop_init_with_backend(
 
 #if !defined(_WIN32) && !defined(__MSDOS__) && !defined(__DOS__) &&            \
     !defined(DOS)
+  l->wakeup_pipe[0] = -1;
+  l->wakeup_pipe[1] = -1;
 #if defined(CAH_HAVE_EPOLL)
   l->epoll_fd = -1;
 #endif
@@ -603,27 +617,24 @@ NO_DISCARD c_abstract_http_error_t http_loop_init_with_backend(
       (struct TimerNode *)malloc(l->timer_capacity * sizeof(struct TimerNode));
   if (!l->timers) {
     LOG_DEBUG("http_loop_init: Error ENOMEM (timers array)");
-    free(l);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
   l->fd_capacity = 16;
   l->fds = (struct FdNode *)malloc(l->fd_capacity * sizeof(struct FdNode));
   if (!l->fds) {
     LOG_DEBUG("http_loop_init: Error ENOMEM (fds array)");
-    free(l->timers);
-    free(l);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
 #if defined(_WIN32)
   l->wakeup_event = CreateEvent(NULL, FALSE, FALSE, NULL);
   if (!l->wakeup_event) {
     LOG_DEBUG("http_loop_init: Error EIO (CreateEvent failed)");
-    free(l->fds);
-    free(l->timers);
-    free(l);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
 #if defined(CAH_HAVE_IOCP_WSAPOLL)
   if (l->backend == HTTP_LOOP_BACKEND_IOCP) {
@@ -636,11 +647,8 @@ NO_DISCARD c_abstract_http_error_t http_loop_init_with_backend(
       l->iocp_handle = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
     }
     if (!l->iocp_handle) {
-      CloseHandle(l->wakeup_event);
-      free(l->fds);
-      free(l->timers);
-      free(l);
-      return C_ABSTRACT_HTTP_ERR_IO;
+      rc = C_ABSTRACT_HTTP_ERR_IO;
+      goto cleanup;
     }
   }
 #endif
@@ -649,10 +657,8 @@ NO_DISCARD c_abstract_http_error_t http_loop_init_with_backend(
 #else
   if (pipe(l->wakeup_pipe) < 0) {
     LOG_DEBUG("http_loop_init: Error EIO (pipe failed)");
-    free(l->fds);
-    free(l->timers);
-    free(l);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
   fcntl(l->wakeup_pipe[0], F_SETFL, O_NONBLOCK);
   fcntl(l->wakeup_pipe[1], F_SETFL, O_NONBLOCK);
@@ -672,12 +678,8 @@ NO_DISCARD c_abstract_http_error_t http_loop_init_with_backend(
 #endif
     }
     if (l->epoll_fd < 0) {
-      close(l->wakeup_pipe[0]);
-      close(l->wakeup_pipe[1]);
-      free(l->fds);
-      free(l->timers);
-      free(l);
-      return C_ABSTRACT_HTTP_ERR_IO;
+      rc = C_ABSTRACT_HTTP_ERR_IO;
+      goto cleanup;
     }
     memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN;
@@ -698,12 +700,8 @@ NO_DISCARD c_abstract_http_error_t http_loop_init_with_backend(
       l->kq_fd = kqueue();
     }
     if (l->kq_fd < 0) {
-      close(l->wakeup_pipe[0]);
-      close(l->wakeup_pipe[1]);
-      free(l->fds);
-      free(l->timers);
-      free(l);
-      return C_ABSTRACT_HTTP_ERR_IO;
+      rc = C_ABSTRACT_HTTP_ERR_IO;
+      goto cleanup;
     }
     EV_SET(&kev, (uintptr_t)l->wakeup_pipe[0], EVFILT_READ, EV_ADD | EV_ENABLE,
            0, 0, NULL);
@@ -717,6 +715,22 @@ NO_DISCARD c_abstract_http_error_t http_loop_init_with_backend(
   *loop = l;
   LOG_DEBUG("http_loop_init: Success");
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+#if defined(_WIN32)
+  if (l->wakeup_event) {
+    CloseHandle(l->wakeup_event);
+  }
+#elif !defined(__MSDOS__) && !defined(__DOS__) && !defined(DOS)
+  if (l->wakeup_pipe[0] >= 0) {
+    close(l->wakeup_pipe[0]);
+    close(l->wakeup_pipe[1]);
+  }
+#endif
+  free(l->fds);
+  free(l->timers);
+  free(l);
+  return rc;
 }
 
 /** @brief Initialize a new event loop instance */
@@ -885,13 +899,24 @@ http_loop_add_fd(struct ModalityEventLoop *loop, int fd, int events,
 #endif
 
 #if defined(CAH_HAVE_EPOLL)
-  return epoll_sync_fd(loop, EPOLL_CTL_ADD, fd, events);
+  {
+    c_abstract_http_error_t rc = epoll_sync_fd(loop, EPOLL_CTL_ADD, fd, events);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      loop->fds[i].active = 0;
+      return rc;
+    }
+  }
 #elif defined(CAH_HAVE_KQUEUE)
-  return kqueue_sync_fd(loop, fd, 0, events);
-#else
+  {
+    c_abstract_http_error_t rc = kqueue_sync_fd(loop, fd, 0, events);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      loop->fds[i].active = 0;
+      return rc;
+    }
+  }
+#endif
   LOG_DEBUG("http_loop_add_fd: Success");
   return C_ABSTRACT_HTTP_SUCCESS;
-#endif
 }
 
 /** @brief Modify watched events for a file descriptor in the event loop */
@@ -915,18 +940,26 @@ http_loop_mod_fd(struct ModalityEventLoop *loop, int fd, int events) {
 
   for (i = 0; i < loop->fd_count; ++i) {
     if (loop->fds[i].active && loop->fds[i].fd == fd) {
-#if defined(CAH_HAVE_KQUEUE)
+#if defined(CAH_HAVE_EPOLL) || defined(CAH_HAVE_KQUEUE)
       int old_ev = loop->fds[i].events;
+      c_abstract_http_error_t rc;
 #endif
       loop->fds[i].events = events;
 #if defined(CAH_HAVE_EPOLL)
-      return epoll_sync_fd(loop, EPOLL_CTL_MOD, fd, events);
+      rc = epoll_sync_fd(loop, EPOLL_CTL_MOD, fd, events);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        loop->fds[i].events = old_ev;
+        return rc;
+      }
 #elif defined(CAH_HAVE_KQUEUE)
-      return kqueue_sync_fd(loop, fd, old_ev, events);
-#else
+      rc = kqueue_sync_fd(loop, fd, old_ev, events);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        loop->fds[i].events = old_ev;
+        return rc;
+      }
+#endif
       LOG_DEBUG("http_loop_mod_fd: Success");
       return C_ABSTRACT_HTTP_SUCCESS;
-#endif
     }
   }
   LOG_DEBUG("http_loop_mod_fd: Error ENOENT");
@@ -1032,9 +1065,7 @@ http_loop_add_timer(struct ModalityEventLoop *loop, long timeout_ms,
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       return rc;
     }
-    id = ++loop->next_timer_id;
-    if (out_timer_id)
-      *out_timer_id = id;
+    id = loop->next_timer_id + 1;
     loop->timers[loop->timer_count].expiration = base_ms + timeout_ms;
   }
   loop->timers[loop->timer_count].id = id;
@@ -1045,6 +1076,9 @@ http_loop_add_timer(struct ModalityEventLoop *loop, long timeout_ms,
   rc = timer_heap_up(loop, loop->timer_count);
   if (rc != C_ABSTRACT_HTTP_SUCCESS)
     return rc;
+  loop->next_timer_id = id;
+  if (out_timer_id)
+    *out_timer_id = id;
   loop->timer_count++;
 
   LOG_DEBUG("http_loop_add_timer: Success");
@@ -1108,19 +1142,19 @@ process_timers(struct ModalityEventLoop *loop) {
     }
 
     fired = loop->timers[0];
-    loop->timers[0].active = 0;
     fired.active = fired.active ? 1 : 0;
 
     /* Remove min element */
-    if (loop->timer_count > 1) {
-      loop->timers[0] = loop->timers[loop->timer_count - 1];
+    loop->timer_count--;
+    if (loop->timer_count > 0) {
+      loop->timers[0] = loop->timers[loop->timer_count];
       rc = timer_heap_down(loop, 0);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
         loop->timers[0] = fired;
+        loop->timer_count++;
         return rc;
       }
     }
-    loop->timer_count--;
 
     if (fired.active) {
       c_abstract_http_error_t cb_rc = fired.cb(loop, fired.id, fired.user_data);

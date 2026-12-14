@@ -102,6 +102,12 @@ TEST test_wininet_lifecycle(void) {
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_wininet_context_free(ctx));
 
 #if !defined(_WIN32)
+  rc = http_wininet_context_init(&ctx);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, rc);
+  *(void **)ctx = NULL;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_wininet_context_free(ctx));
+  ctx = NULL;
+
   g_mock_wininet_context_init_fail = 1;
   rc = http_wininet_context_init(&ctx);
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, rc);
@@ -774,11 +780,21 @@ TEST test_wininet_send_mock_failures(void) {
   g_mock_wininet_read_file_fail = 0;
   g_mock_wininet_read_chunks = 0;
 
-  /* body realloc fail */
+  /* body realloc fail (chunk 1 and chunk 2 without double-free) */
   g_mock_wininet_read_chunks = 1;
   g_mock_wininet_body_realloc_fail = 1;
+  res = (struct HttpResponse *)(size_t)1;
   rc = http_wininet_send(ctx, &req, &res);
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, rc);
+  ASSERT(res == NULL);
+  g_mock_wininet_body_realloc_fail = 0;
+  g_mock_wininet_read_chunks = 0;
+
+  g_mock_wininet_read_chunks = 2;
+  g_mock_wininet_body_realloc_fail = 2;
+  rc = http_wininet_send(ctx, &req, &res);
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, rc);
+  ASSERT(res == NULL);
   g_mock_wininet_body_realloc_fail = 0;
   g_mock_wininet_read_chunks = 0;
 
@@ -1072,19 +1088,18 @@ TEST test_wininet_coverage_branches(void) {
   g_mock_wininet_close_fail = 1;
   rc = http_wininet_send(ctx, &req, &res);
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
-  if (res) {
-    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
-    free(res);
-    res = NULL;
-  }
+  ASSERT(res == NULL);
+  g_mock_wininet_close_fail = 1;
+  g_mock_response_free_fail = 1;
+  rc = http_wininet_send(ctx, &req, &res);
+  g_mock_response_free_fail = 0;
+  g_mock_wininet_close_fail = 0;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
+  ASSERT(res == NULL);
   g_mock_wininet_close_fail = 2;
   rc = http_wininet_send(ctx, &req, &res);
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
-  if (res) {
-    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
-    free(res);
-    res = NULL;
-  }
+  ASSERT(res == NULL);
   /* Close handle failure when rc is already an error */
   g_mock_wininet_close_fail = 1;
   g_mock_wininet_send_request_fail = 1;
@@ -1301,8 +1316,12 @@ TEST test_wininet_protocol_user_agent_and_send_multi(void) {
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&bad_req));
 
     g_mock_wininet_open_fail = 1;
+    memset(&f1, 0, sizeof(f1));
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
               http_wininet_send_multi(ctx, loop, &multi, futs));
+    ASSERT_EQ(1, f1.is_ready);
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, f1.error_code);
+    ASSERT(f1.response == NULL);
     g_mock_wininet_open_fail = 0;
 
     g_mock_wininet_crack_url_fail = 1;
@@ -1718,39 +1737,47 @@ TEST test_wininet_tls_ca_mtls_and_spki_pinning(void) {
   struct HttpFuture *futs[1];
   FILE *fp = NULL;
 
-  fp = fopen(ca_file, "wb");
+#if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
+#define CAH_WININET_TEST_FOPEN_WB(out_fp, path) fopen_s(&(out_fp), (path), "wb")
+#else
+#define CAH_WININET_TEST_FOPEN_WB(out_fp, path) ((out_fp) = fopen((path), "wb"))
+#endif
+
+  CAH_WININET_TEST_FOPEN_WB(fp, ca_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_other_cert),
             fwrite(k_other_cert, 1, sizeof(k_other_cert), fp));
   fclose(fp);
 
-  fp = fopen(cert_file, "wb");
+  CAH_WININET_TEST_FOPEN_WB(fp, cert_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_srv_cert), fwrite(k_srv_cert, 1, sizeof(k_srv_cert), fp));
   fclose(fp);
 
-  fp = fopen(key_file, "wb");
+  CAH_WININET_TEST_FOPEN_WB(fp, key_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_srv_cert), fwrite(k_srv_cert, 1, sizeof(k_srv_cert), fp));
   fclose(fp);
 
-  fp = fopen(pfx_file, "wb");
+  CAH_WININET_TEST_FOPEN_WB(fp, pfx_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_pfx_valid),
             fwrite(k_pfx_valid, 1, sizeof(k_pfx_valid), fp));
   fclose(fp);
 
-  fp = fopen(pfx_empty_file, "wb");
+  CAH_WININET_TEST_FOPEN_WB(fp, pfx_empty_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_pfx_empty),
             fwrite(k_pfx_empty, 1, sizeof(k_pfx_empty), fp));
   fclose(fp);
 
-  fp = fopen(bad_file, "wb");
+  CAH_WININET_TEST_FOPEN_WB(fp, bad_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_bad_bytes),
             fwrite(k_bad_bytes, 1, sizeof(k_bad_bytes), fp));
   fclose(fp);
+
+#undef CAH_WININET_TEST_FOPEN_WB
 
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_wininet_context_init(&ctx));
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_init(&cfg));
@@ -1941,6 +1968,34 @@ TEST test_wininet_tls_ca_mtls_and_spki_pinning(void) {
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_wininet_context_free(ctx));
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
             c_abstract_http_test_wininet_wincrypt_fault(6, 0));
+
+  /* Rollback partial CA store on mTLS failure + cleanup release error +
+   * context_free with g_mock_config_free_fail and active TLS handles */
+  {
+    struct HttpTransportContext *ctx_tls = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_wininet_context_init(&ctx_tls));
+    cfg.ca_path = (char *)ca_file;
+    cfg.ca_buffer = NULL;
+    cfg.ca_buffer_len = 0;
+    cfg.client_cert_path = (char *)"nonexistent_wininet_cli.der";
+    cfg.client_key_path = (char *)key_file;
+    cfg.cert_pin_sha256 = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_ACCES,
+              http_wininet_config_apply(ctx_tls, &cfg));
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_test_wininet_wincrypt_fault(6, -2));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_wininet_config_apply(ctx_tls, &cfg));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_test_wininet_wincrypt_fault(6, 0));
+
+    cfg.client_cert_path = (char *)pfx_file;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_wininet_config_apply(ctx_tls, &cfg));
+    g_mock_config_free_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_wininet_context_free(ctx_tls));
+    g_mock_config_free_fail = 0;
+  }
 
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&multi));
   req.url = NULL;

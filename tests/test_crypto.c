@@ -647,6 +647,39 @@ TEST test_h3_shared_helpers(void) {
 #endif
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
             c_abstract_http_h3_apply_tls_config(&dst, &src));
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+  /* Atomic OOM rollback: pre-existing dst fields must stay intact */
+  {
+    static const unsigned char k_ca_bytes2[] = {0x30, 0x02, 0x05, 0x00};
+    struct HttpConfig src2;
+    int step;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_init(&src2));
+    src2.version_mask = HTTP_VERSION_3;
+    src2.tls_version_mask = HTTP_TLS_VERSION_1_3;
+    src2.ca_path = (char *)"ca_new.pem";
+    src2.ca_buffer = (unsigned char *)k_ca_bytes2;
+    src2.ca_buffer_len = sizeof(k_ca_bytes2);
+    src2.client_cert_path = (char *)"cert_new.pem";
+    src2.client_key_path = (char *)"key_new.pem";
+    src2.cert_pin_sha256 =
+        (char *)"sha256//BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+    for (step = 0; step < 5; ++step) {
+      g_mock_alloc_fail = 1;
+      g_mock_alloc_count = step;
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM,
+                c_abstract_http_h3_apply_tls_config(&dst, &src2));
+      g_mock_alloc_fail = 0;
+      g_mock_alloc_count = 0;
+      ASSERT_STR_EQ("ca.pem", dst.ca_path);
+      ASSERT_EQ(sizeof(k_ca_bytes), dst.ca_buffer_len);
+      ASSERT_EQ(0, memcmp(dst.ca_buffer, k_ca_bytes, sizeof(k_ca_bytes)));
+      ASSERT_STR_EQ("cert.pem", dst.client_cert_path);
+      ASSERT_STR_EQ("key.pem", dst.client_key_path);
+      ASSERT_STR_EQ("sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    dst.cert_pin_sha256);
+    }
+  }
+#endif
   src.ca_path = NULL;
   src.ca_buffer = NULL;
   src.ca_buffer_len = 0;
@@ -1029,6 +1062,12 @@ TEST test_x509_pem_der_and_spki_helpers(void) {
                                                   &der_out, &der_len));
       g_mock_alloc_fail = 1;
       g_mock_alloc_count = 0;
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM,
+                c_abstract_http_pem_or_der_decode(
+                    (const unsigned char *)pem_buf, strlen(pem_buf), &der_out,
+                    &der_len));
+      g_mock_alloc_fail = 1;
+      g_mock_alloc_count = 1;
       ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM,
                 c_abstract_http_pem_or_der_decode(
                     (const unsigned char *)pem_buf, strlen(pem_buf), &der_out,

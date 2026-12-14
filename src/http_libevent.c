@@ -78,13 +78,15 @@ NO_DISCARD c_abstract_http_error_t http_libevent_global_init(void) {
     return C_ABSTRACT_HTTP_ERR_IO;
   }
 #endif
-  libevent_global_init_count++;
 #ifdef _WIN32
-  if (libevent_global_init_count == 1) {
+  if (libevent_global_init_count == 0) {
     WSADATA wsaData;
-    WSAStartup(MAKEWORD(2, 2), &wsaData);
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+      return C_ABSTRACT_HTTP_ERR_IO;
+    }
   }
 #endif
+  libevent_global_init_count++;
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -171,6 +173,11 @@ NO_DISCARD c_abstract_http_error_t http_libevent_config_apply(
     struct HttpTransportContext *ctx, const struct HttpConfig *config) {
   c_abstract_http_error_t rc;
   if (!ctx || !config) {
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  if ((config->client_cert_path && !config->client_key_path) ||
+      (!config->client_cert_path && config->client_key_path) ||
+      (config->ca_buffer_len > 0 && !config->ca_buffer)) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
   ctx->config.timeout_ms = config->timeout_ms;
@@ -266,6 +273,57 @@ NO_DISCARD c_abstract_http_error_t http_libevent_config_apply(
   } else if (ctx->config.proxy_password) {
     free(ctx->config.proxy_password);
     ctx->config.proxy_password = NULL;
+  }
+
+  free(ctx->config.ca_path);
+  ctx->config.ca_path = NULL;
+  if (config->ca_path) {
+    rc = c_abstract_http_strdup(config->ca_path, &ctx->config.ca_path);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      return rc;
+    }
+  }
+
+  free(ctx->config.ca_buffer);
+  ctx->config.ca_buffer = NULL;
+  ctx->config.ca_buffer_len = 0;
+  if (config->ca_buffer && config->ca_buffer_len > 0) {
+    ctx->config.ca_buffer = (unsigned char *)malloc(config->ca_buffer_len);
+    if (!ctx->config.ca_buffer) {
+      return C_ABSTRACT_HTTP_ERR_NOMEM;
+    }
+    memcpy(ctx->config.ca_buffer, config->ca_buffer, config->ca_buffer_len);
+    ctx->config.ca_buffer_len = config->ca_buffer_len;
+  }
+
+  free(ctx->config.client_cert_path);
+  ctx->config.client_cert_path = NULL;
+  if (config->client_cert_path) {
+    rc = c_abstract_http_strdup(config->client_cert_path,
+                                &ctx->config.client_cert_path);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      return rc;
+    }
+  }
+
+  free(ctx->config.client_key_path);
+  ctx->config.client_key_path = NULL;
+  if (config->client_key_path) {
+    rc = c_abstract_http_strdup(config->client_key_path,
+                                &ctx->config.client_key_path);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      return rc;
+    }
+  }
+
+  free(ctx->config.cert_pin_sha256);
+  ctx->config.cert_pin_sha256 = NULL;
+  if (config->cert_pin_sha256) {
+    rc = c_abstract_http_strdup(config->cert_pin_sha256,
+                                &ctx->config.cert_pin_sha256);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      return rc;
+    }
   }
 
   return C_ABSTRACT_HTTP_SUCCESS;
@@ -502,7 +560,49 @@ struct libevent_state {
   int error_code;
   /** @brief Flag indicating completion */
   int done;
+#if defined(CAH_LIBEVENT_HAVE_MBEDTLS)
+  /** @brief mbedTLS SSL configuration owned by this request */
+  mbedtls_ssl_config *mconf;
+  /** @brief mbedTLS entropy context owned by this request */
+  mbedtls_entropy_context *ment;
+  /** @brief mbedTLS CTR-DRBG RNG context owned by this request */
+  mbedtls_ctr_drbg_context *mdrbg;
+  /** @brief Optional mbedTLS X.509 CA chain owned by this request */
+  mbedtls_x509_crt *mca;
+#endif
 };
+
+#if defined(CAH_LIBEVENT_HAVE_MBEDTLS)
+/**
+ * @brief Free mbedTLS per-connection contexts attached to a libevent state.
+ * @param st Active libevent request state.
+ */
+static void ev_free_mbedtls_state(struct libevent_state *st) {
+  if (!st) {
+    return;
+  }
+  if (st->mca) {
+    mbedtls_x509_crt_free(st->mca);
+    free(st->mca);
+    st->mca = NULL;
+  }
+  if (st->mdrbg) {
+    mbedtls_ctr_drbg_free(st->mdrbg);
+    free(st->mdrbg);
+    st->mdrbg = NULL;
+  }
+  if (st->ment) {
+    mbedtls_entropy_free(st->ment);
+    free(st->ment);
+    st->ment = NULL;
+  }
+  if (st->mconf) {
+    mbedtls_ssl_config_free(st->mconf);
+    free(st->mconf);
+    st->mconf = NULL;
+  }
+}
+#endif
 
 /**
  * @brief Initialize allocated HttpResponse inside libevent completion handler.
@@ -901,16 +1001,19 @@ ev_build_proxy_auth(const char *user, const char *pass, char **out_val) {
  * @param dial_port Target port or proxy port.
  * @param is_https Non-zero when TLS `bufferevent_openssl_socket_new` is needed.
  * @param sni_host Origin SNI hostname.
+ * @param state Active libevent request state receiving TLS allocations.
  * @param out_conn Output connection handle.
  * @return C_ABSTRACT_HTTP_SUCCESS or error code.
  */
-NO_DISCARD static c_abstract_http_error_t
-ev_open_connection(const struct HttpTransportContext *ctx,
-                   struct event_base *base, const char *dial_host,
-                   int dial_port, int is_https, const char *sni_host,
-                   struct evhttp_connection **out_conn) {
+NO_DISCARD static c_abstract_http_error_t ev_open_connection(
+    const struct HttpTransportContext *ctx, struct event_base *base,
+    const char *dial_host, int dial_port, int is_https, const char *sni_host,
+    struct libevent_state *state, struct evhttp_connection **out_conn) {
   struct evhttp_connection *conn = NULL;
   (void)sni_host;
+#if !defined(CAH_LIBEVENT_HAVE_MBEDTLS)
+  (void)state;
+#endif
 
   if (is_https) {
     if (ctx->config.tls_version_mask != 0 &&
@@ -994,29 +1097,27 @@ ev_open_connection(const struct HttpTransportContext *ctx,
       mbedtls_ctr_drbg_context *mdrbg =
           (mbedtls_ctr_drbg_context *)calloc(1, sizeof(*mdrbg));
       mbedtls_x509_crt *mca = NULL;
-      mbedtls_dyncontext *mdyn;
-      struct bufferevent *bev;
+      mbedtls_dyncontext *mdyn = NULL;
+      struct bufferevent *bev = NULL;
+      int inited = 0;
+      int ca_inited = 0;
+      c_abstract_http_error_t mrc = C_ABSTRACT_HTTP_SUCCESS;
+
       if (!mconf || !ment || !mdrbg) {
-        free(mconf);
-        free(ment);
-        free(mdrbg);
-        return C_ABSTRACT_HTTP_ERR_NOMEM;
+        mrc = C_ABSTRACT_HTTP_ERR_NOMEM;
+        goto cleanup;
       }
       mbedtls_ssl_config_init(mconf);
       mbedtls_entropy_init(ment);
       mbedtls_ctr_drbg_init(mdrbg);
+      inited = 1;
       if (mbedtls_ctr_drbg_seed(mdrbg, mbedtls_entropy_func, ment, NULL, 0) !=
               0 ||
           mbedtls_ssl_config_defaults(mconf, MBEDTLS_SSL_IS_CLIENT,
                                       MBEDTLS_SSL_TRANSPORT_STREAM,
                                       MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
-        mbedtls_ctr_drbg_free(mdrbg);
-        mbedtls_entropy_free(ment);
-        mbedtls_ssl_config_free(mconf);
-        free(mdrbg);
-        free(ment);
-        free(mconf);
-        return C_ABSTRACT_HTTP_ERR_IO;
+        mrc = C_ABSTRACT_HTTP_ERR_IO;
+        goto cleanup;
       }
       mbedtls_ssl_conf_authmode(mconf, ctx->config.verify_peer
                                            ? MBEDTLS_SSL_VERIFY_REQUIRED
@@ -1025,41 +1126,21 @@ ev_open_connection(const struct HttpTransportContext *ctx,
       if (ctx->config.ca_path) {
         mca = (mbedtls_x509_crt *)calloc(1, sizeof(*mca));
         if (!mca) {
-          mbedtls_ctr_drbg_free(mdrbg);
-          mbedtls_entropy_free(ment);
-          mbedtls_ssl_config_free(mconf);
-          free(mdrbg);
-          free(ment);
-          free(mconf);
-          return C_ABSTRACT_HTTP_ERR_NOMEM;
+          mrc = C_ABSTRACT_HTTP_ERR_NOMEM;
+          goto cleanup;
         }
         mbedtls_x509_crt_init(mca);
+        ca_inited = 1;
         if (mbedtls_x509_crt_parse_file(mca, ctx->config.ca_path) < 0) {
-          mbedtls_x509_crt_free(mca);
-          free(mca);
-          mbedtls_ctr_drbg_free(mdrbg);
-          mbedtls_entropy_free(ment);
-          mbedtls_ssl_config_free(mconf);
-          free(mdrbg);
-          free(ment);
-          free(mconf);
-          return C_ABSTRACT_HTTP_ERR_ACCES;
+          mrc = C_ABSTRACT_HTTP_ERR_ACCES;
+          goto cleanup;
         }
         mbedtls_ssl_conf_ca_chain(mconf, mca, NULL);
       }
       mdyn = bufferevent_mbedtls_dyncontext_new(mconf);
       if (!mdyn) {
-        if (mca) {
-          mbedtls_x509_crt_free(mca);
-          free(mca);
-        }
-        mbedtls_ctr_drbg_free(mdrbg);
-        mbedtls_entropy_free(ment);
-        mbedtls_ssl_config_free(mconf);
-        free(mdrbg);
-        free(ment);
-        free(mconf);
-        return C_ABSTRACT_HTTP_ERR_NOMEM;
+        mrc = C_ABSTRACT_HTTP_ERR_NOMEM;
+        goto cleanup;
       }
       if (sni_host && sni_host[0] != '\0') {
         mbedtls_ssl_set_hostname(mdyn, sni_host);
@@ -1068,13 +1149,48 @@ ev_open_connection(const struct HttpTransportContext *ctx,
           base, -1, mdyn, BUFFEREVENT_SSL_CONNECTING, BEV_OPT_CLOSE_ON_FREE);
       if (!bev) {
         bufferevent_mbedtls_dyncontext_free(mdyn);
-        return C_ABSTRACT_HTTP_ERR_NOMEM;
+        mrc = C_ABSTRACT_HTTP_ERR_NOMEM;
+        goto cleanup;
       }
       conn = evhttp_connection_base_bufferevent_new(base, NULL, bev, dial_host,
                                                     (unsigned short)dial_port);
       if (!conn) {
         bufferevent_free(bev);
-        return C_ABSTRACT_HTTP_ERR_NOMEM;
+        mrc = C_ABSTRACT_HTTP_ERR_NOMEM;
+        goto cleanup;
+      }
+      state->mconf = mconf;
+      state->ment = ment;
+      state->mdrbg = mdrbg;
+      state->mca = mca;
+      mconf = NULL;
+      ment = NULL;
+      mdrbg = NULL;
+      mca = NULL;
+
+    cleanup:
+      if (mca) {
+        if (ca_inited) {
+          mbedtls_x509_crt_free(mca);
+        }
+        free(mca);
+      }
+      if (inited) {
+        if (mdrbg) {
+          mbedtls_ctr_drbg_free(mdrbg);
+        }
+        if (ment) {
+          mbedtls_entropy_free(ment);
+        }
+        if (mconf) {
+          mbedtls_ssl_config_free(mconf);
+        }
+      }
+      free(mdrbg);
+      free(ment);
+      free(mconf);
+      if (mrc != C_ABSTRACT_HTTP_SUCCESS) {
+        return mrc;
       }
     }
 #else
@@ -1131,22 +1247,22 @@ NO_DISCARD static c_abstract_http_error_t ev_submit_request_on_base(
   const char *proxy_path = "/";
   int is_https = 0;
   int proxy_https = 0;
-  const char *dial_host;
-  int dial_port;
-  const char *req_uri;
+  const char *dial_host = NULL;
+  int dial_port = 0;
+  const char *req_uri = NULL;
   struct evhttp_request *req_ev = NULL;
-  struct evkeyvalq *output_headers;
+  struct evkeyvalq *output_headers = NULL;
   int method_cmd = 0;
   int has_ua = 0;
   int has_cookie = 0;
   int has_clen = 0;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   state->ctx = ctx;
   rc =
       ev_parse_url_parts(req->url, host, sizeof(host), &port, &path, &is_https);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
 
   if (ctx->config.proxy_url && !is_https) {
@@ -1154,7 +1270,7 @@ NO_DISCARD static c_abstract_http_error_t ev_submit_request_on_base(
                             sizeof(proxy_host), &proxy_port, &proxy_path,
                             &proxy_https);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
     if (proxy_https && proxy_path) {
       LOG_DEBUG("ev_submit_request_on_base: proxy %s", proxy_host);
@@ -1170,16 +1286,15 @@ NO_DISCARD static c_abstract_http_error_t ev_submit_request_on_base(
 
   state->base = base;
   rc = ev_open_connection(ctx, base, dial_host, dial_port, is_https, host,
-                          &state->conn);
+                          state, &state->conn);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
 
   req_ev = evhttp_request_new(http_request_done, state);
   if (!req_ev) {
-    evhttp_connection_free(state->conn);
-    state->conn = NULL;
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
   if (req->on_chunk) {
@@ -1223,10 +1338,7 @@ NO_DISCARD static c_abstract_http_error_t ev_submit_request_on_base(
     rc = http_cookie_jar_build_header(ctx->config.cookie_jar, req->url,
                                       &cookie_hdr);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      evhttp_request_free(req_ev);
-      evhttp_connection_free(state->conn);
-      state->conn = NULL;
-      return rc;
+      goto cleanup;
     }
     if (cookie_hdr) {
       if (evhttp_add_header(output_headers, "Cookie", cookie_hdr) != 0) {
@@ -1253,10 +1365,7 @@ NO_DISCARD static c_abstract_http_error_t ev_submit_request_on_base(
     rc = ev_build_proxy_auth(ctx->config.proxy_username,
                              ctx->config.proxy_password, &auth_val);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      evhttp_request_free(req_ev);
-      evhttp_connection_free(state->conn);
-      state->conn = NULL;
-      return rc;
+      goto cleanup;
     }
     if (evhttp_add_header(output_headers, "Proxy-Authorization", auth_val) !=
         0) {
@@ -1275,13 +1384,10 @@ NO_DISCARD static c_abstract_http_error_t ev_submit_request_on_base(
     char buf[4096];
     size_t read_bytes = 0;
     for (;;) {
-      c_abstract_http_error_t r = req->read_chunk(
-          req->read_chunk_user_data, buf, sizeof(buf), &read_bytes);
-      if (r != C_ABSTRACT_HTTP_SUCCESS) {
-        evhttp_request_free(req_ev);
-        evhttp_connection_free(state->conn);
-        state->conn = NULL;
-        return r;
+      rc = req->read_chunk(req->read_chunk_user_data, buf, sizeof(buf),
+                           &read_bytes);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        goto cleanup;
       }
       if (read_bytes == 0) {
         break;
@@ -1294,22 +1400,38 @@ NO_DISCARD static c_abstract_http_error_t ev_submit_request_on_base(
 
   rc = get_method_cmd(req->method, &method_cmd);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    evhttp_request_free(req_ev);
-    evhttp_connection_free(state->conn);
-    state->conn = NULL;
-    return rc;
+    goto cleanup;
   }
-  if (evhttp_make_request(state->conn, req_ev, method_cmd, req_uri) != 0) {
-#if !defined(C_ABSTRACT_HTTP_HAVE_REAL_LIBEVENT)
-    evhttp_request_free(req_ev);
+  if (evhttp_make_request(state->conn, req_ev,
+#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
+    defined(C_ABSTRACT_HTTP_HAVE_REAL_LIBEVENT)
+                          (enum evhttp_cmd_type)method_cmd,
+#else
+                          method_cmd,
 #endif
-    evhttp_connection_free(state->conn);
-    state->conn = NULL;
-    return (c_abstract_http_error_t)ECONNREFUSED;
+                          req_uri) != 0) {
+#if defined(C_ABSTRACT_HTTP_HAVE_REAL_LIBEVENT)
+    req_ev = NULL;
+#endif
+    rc = (c_abstract_http_error_t)ECONNREFUSED;
+    goto cleanup;
   }
 
   *out_req_ev = req_ev;
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  if (req_ev) {
+    evhttp_request_free(req_ev);
+  }
+  if (state->conn) {
+    evhttp_connection_free(state->conn);
+    state->conn = NULL;
+  }
+#if defined(CAH_LIBEVENT_HAVE_MBEDTLS)
+  ev_free_mbedtls_state(state);
+#endif
+  return rc;
 }
 
 /**
@@ -1353,7 +1475,10 @@ ev_prepare_effective_req(const struct HttpRequest *req,
                           req->headers.headers[i].value);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       c_abstract_http_error_t frc = http_headers_free(&flat_req->headers);
-      return frc != C_ABSTRACT_HTTP_SUCCESS ? frc : rc;
+      if (frc != C_ABSTRACT_HTTP_SUCCESS) {
+        return frc;
+      }
+      return rc;
     }
   }
   rc = http_request_flatten_parts(flat_req);
@@ -1362,7 +1487,10 @@ ev_prepare_effective_req(const struct HttpRequest *req,
     free(flat_req->body);
     flat_req->body = NULL;
     frc = http_headers_free(&flat_req->headers);
-    return frc != C_ABSTRACT_HTTP_SUCCESS ? frc : rc;
+    if (frc != C_ABSTRACT_HTTP_SUCCESS) {
+      return frc;
+    }
+    return rc;
   }
   *out_flattened = 1;
   *out_eff = flat_req;
@@ -1460,23 +1588,31 @@ ev_send_single_hop(struct HttpTransportContext *ctx,
   if (state.error_code != 0) {
     rc = (c_abstract_http_error_t)state.error_code;
     if (*res) {
-      c_abstract_http_error_t frc = http_response_free(*res);
-      free(*res);
+      struct HttpResponse *tmp_res = *res;
+      c_abstract_http_error_t saved_err = rc;
       *res = NULL;
-      if (frc != C_ABSTRACT_HTTP_SUCCESS) {
-        rc = frc;
+      rc = http_response_free(tmp_res);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        free(tmp_res);
+        goto after_ev_err_res_free;
       }
+      rc = saved_err;
+      free(tmp_res);
     }
   } else if (!*res) {
     rc = (c_abstract_http_error_t)ECONNREFUSED;
   } else {
     rc = C_ABSTRACT_HTTP_SUCCESS;
   }
+after_ev_err_res_free:;
 
 #if !defined(C_ABSTRACT_HTTP_HAVE_REAL_LIBEVENT)
   evhttp_request_free(req_ev);
 #endif
   evhttp_connection_free(state.conn);
+#if defined(CAH_LIBEVENT_HAVE_MBEDTLS)
+  ev_free_mbedtls_state(&state);
+#endif
   event_base_free(base);
   return rc;
 }
@@ -1750,7 +1886,7 @@ ev_arm_multi_slot(struct HttpTransportContext *ctx,
   const struct HttpRequest *eff_req = NULL;
   c_abstract_http_error_t rc;
 
-  if (!slot->future) {
+  if (!slot->future || !req) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
   rc = ev_prepare_effective_req(req, &slot->flat_req, &slot->flattened,
@@ -1763,7 +1899,7 @@ ev_arm_multi_slot(struct HttpTransportContext *ctx,
     if (batch->first_err == C_ABSTRACT_HTTP_SUCCESS) {
       batch->first_err = rc;
     }
-    return !slot->future ? rc : C_ABSTRACT_HTTP_SUCCESS;
+    return rc;
   }
   slot->st.req = eff_req;
   slot->st.res = &slot->res;
@@ -1777,7 +1913,7 @@ ev_arm_multi_slot(struct HttpTransportContext *ctx,
     if (batch->first_err == C_ABSTRACT_HTTP_SUCCESS) {
       batch->first_err = rc;
     }
-    return !slot->future ? rc : C_ABSTRACT_HTTP_SUCCESS;
+    return rc;
   }
   (*out_active)++;
   return C_ABSTRACT_HTTP_SUCCESS;
@@ -1819,59 +1955,74 @@ NO_DISCARD static c_abstract_http_error_t ev_finish_multi_cleanup(
     c_abstract_http_error_t primary_rc) {
   size_t i;
   c_abstract_http_error_t cleanup_err = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   for (i = 0; i < count; ++i) {
     if (!slots[i].settled && slots[i].res) {
-      c_abstract_http_error_t rrc = http_response_free(slots[i].res);
-      free(slots[i].res);
+      struct HttpResponse *tmp_res = slots[i].res;
       slots[i].res = NULL;
-      if (rrc != C_ABSTRACT_HTTP_SUCCESS &&
-          cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
-        cleanup_err = rrc;
+      rc = http_response_free(tmp_res);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        if (cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
+          cleanup_err = rc;
+        }
+        goto ev_slot_free_res_ptr;
       }
+    ev_slot_free_res_ptr:;
+      free(tmp_res);
     }
 #if !defined(C_ABSTRACT_HTTP_HAVE_REAL_LIBEVENT)
     evhttp_request_free(slots[i].req_ev);
 #endif
     evhttp_connection_free(slots[i].st.conn);
+#if defined(CAH_LIBEVENT_HAVE_MBEDTLS)
+    ev_free_mbedtls_state(&slots[i].st);
+#endif
     if (slots[i].flattened) {
-      c_abstract_http_error_t hrc;
       free(slots[i].flat_req.body);
-      hrc = http_headers_free(&slots[i].flat_req.headers);
-      if (hrc != C_ABSTRACT_HTTP_SUCCESS &&
-          cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
-        cleanup_err = hrc;
+      rc = http_headers_free(&slots[i].flat_req.headers);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        if (cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
+          cleanup_err = rc;
+        }
+        goto ev_slot_next;
       }
     }
+  ev_slot_next:;
   }
   free(slots);
   event_base_free(base);
-  if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
-    if (owned_loop) {
-      c_abstract_http_error_t lrc = http_loop_free(owned_loop);
-      if (lrc != C_ABSTRACT_HTTP_SUCCESS) {
-        return lrc;
-      }
-    }
-    return cleanup_err;
-  }
 
   if (owned_loop) {
-    cleanup_err = http_loop_free(owned_loop);
-    if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
-      return cleanup_err;
+    rc = http_loop_free(owned_loop);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      if (cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
+        cleanup_err = rc;
+      }
+      goto ev_multi_done;
     }
   } else if (caller_loop) {
-    cleanup_err = abstract_http_event_loop_test_unstop(caller_loop);
-    if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
-      return cleanup_err;
+    rc = abstract_http_event_loop_test_unstop(caller_loop);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      if (cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
+        cleanup_err = rc;
+      }
+      goto ev_wakeup_caller;
     }
-    cleanup_err = http_loop_wakeup(caller_loop);
-    if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
-      return cleanup_err;
+  ev_wakeup_caller:;
+    rc = http_loop_wakeup(caller_loop);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      if (cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
+        cleanup_err = rc;
+      }
+      goto ev_multi_done;
     }
   }
-  return primary_rc;
+ev_multi_done:;
+  if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
+    return cleanup_err;
+  }
+  return (primary_rc != C_ABSTRACT_HTTP_SUCCESS) ? primary_rc : rc;
 }
 
 /* Multiplex multiple requests via event_base_loop(EVLOOP_NONBLOCK) on
@@ -1889,7 +2040,7 @@ NO_DISCARD c_abstract_http_error_t http_libevent_send_multi(
   c_abstract_http_error_t rc;
   cah_cppcheck_mut_ptr((void *)ctx);
 
-  if (!ctx || !multi || !futures) {
+  if (!ctx || !multi || !futures || (multi->count > 0 && !multi->requests)) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
   if (multi->count == 0) {
@@ -1934,9 +2085,13 @@ NO_DISCARD c_abstract_http_error_t http_libevent_send_multi(
     rc = ev_arm_multi_slot(ctx, &batch, multi->requests[i], &slots[i],
                            &active_slots);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return ev_finish_multi_cleanup(slots, multi->count, base, owned_loop,
-                                     loop, rc);
+      if (!slots[i].settled) {
+        return ev_finish_multi_cleanup(slots, multi->count, base, owned_loop,
+                                       loop, rc);
+      }
+      goto next_ev_multi_slot;
     }
+  next_ev_multi_slot:;
   }
 
   if (active_slots > 0) {

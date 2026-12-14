@@ -14,7 +14,6 @@
 #include "c_abstract_http/log.h"
 #include "crypto_utils.h"
 #include <c_abstract_http/event_loop.h>
-#include <cfs/cfs.h>
 #include <c_abstract_http/http_winhttp.h>
 
 #if defined(_WIN32) && (!defined(_MSC_VER) || _MSC_VER >= 1600)
@@ -264,7 +263,9 @@ winhttp_release_tls_handles(struct HttpTransportContext *ctx) {
     ctx->ca_store = NULL;
   }
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-  if (s_mock_winhttp_release_tls_fail) {
+  if (s_mock_winhttp_release_tls_fail > 0 ||
+      (s_mock_winhttp_release_tls_fail < 0 &&
+       ++s_mock_winhttp_release_tls_fail == 0)) {
     return C_ABSTRACT_HTTP_ERR_IO;
   }
 #endif
@@ -339,7 +340,7 @@ winhttp_apply_tls_materials(struct HttpTransportContext *ctx,
   ctx->config.verify_host = config->verify_host;
   rc = winhttp_opt_strdup(&ctx->config.ca_path, config->ca_path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
   free(ctx->config.ca_buffer);
   ctx->config.ca_buffer = NULL;
@@ -347,7 +348,8 @@ winhttp_apply_tls_materials(struct HttpTransportContext *ctx,
   if (config->ca_buffer && config->ca_buffer_len > 0U) {
     ctx->config.ca_buffer = (unsigned char *)malloc(config->ca_buffer_len);
     if (!ctx->config.ca_buffer) {
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
     }
     memcpy(ctx->config.ca_buffer, config->ca_buffer, config->ca_buffer_len);
     ctx->config.ca_buffer_len = config->ca_buffer_len;
@@ -355,35 +357,36 @@ winhttp_apply_tls_materials(struct HttpTransportContext *ctx,
   rc = winhttp_opt_strdup(&ctx->config.client_cert_path,
                           config->client_cert_path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
   rc =
       winhttp_opt_strdup(&ctx->config.client_key_path, config->client_key_path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
   rc =
       winhttp_opt_strdup(&ctx->config.cert_pin_sha256, config->cert_pin_sha256);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
 
   if (config->ca_path || (config->ca_buffer && config->ca_buffer_len > 0U)) {
     ctx->ca_store = CertOpenStore(CAH_CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
     if (!ctx->ca_store) {
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
     }
     if (config->ca_path) {
       unsigned char *fbuf = NULL;
       size_t flen = 0;
       rc = c_abstract_http_read_file_bytes(config->ca_path, &fbuf, &flen);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rc;
+        goto cleanup;
       }
       rc = winhttp_add_ca_blob(ctx->ca_store, fbuf, flen);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
         free(fbuf);
-        return rc;
+        goto cleanup;
       }
       free(fbuf);
     }
@@ -391,7 +394,7 @@ winhttp_apply_tls_materials(struct HttpTransportContext *ctx,
       rc = winhttp_add_ca_blob(ctx->ca_store, config->ca_buffer,
                                config->ca_buffer_len);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rc;
+        goto cleanup;
       }
     }
   }
@@ -406,12 +409,12 @@ winhttp_apply_tls_materials(struct HttpTransportContext *ctx,
     rc =
         c_abstract_http_read_file_bytes(config->client_cert_path, &cbuf, &clen);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
     rc = c_abstract_http_read_file_bytes(config->client_key_path, &kbuf, &klen);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       free(cbuf);
-      return rc;
+      goto cleanup;
     }
 
     pfx_blob.cbData = (DWORD)clen;
@@ -422,7 +425,8 @@ winhttp_apply_tls_materials(struct HttpTransportContext *ctx,
       free(cbuf);
       free(kbuf);
       if (!ctx->client_cert_ctx) {
-        return C_ABSTRACT_HTTP_ERR_ACCES;
+        rc = C_ABSTRACT_HTTP_ERR_ACCES;
+        goto cleanup;
       }
     } else {
       unsigned char *cder = NULL;
@@ -434,14 +438,14 @@ winhttp_apply_tls_materials(struct HttpTransportContext *ctx,
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
         free(cbuf);
         free(kbuf);
-        return rc;
+        goto cleanup;
       }
       free(cbuf);
       rc = c_abstract_http_pem_or_der_decode(kbuf, klen, &kder, &kder_len);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
         free(kbuf);
         free(cder);
-        return rc;
+        goto cleanup;
       }
       free(kbuf);
       free(kder);
@@ -449,11 +453,20 @@ winhttp_apply_tls_materials(struct HttpTransportContext *ctx,
           CAH_X509_PKCS7_ENCODING, cder, (DWORD)cder_len);
       free(cder);
       if (!ctx->client_cert_ctx) {
-        return C_ABSTRACT_HTTP_ERR_ACCES;
+        rc = C_ABSTRACT_HTTP_ERR_ACCES;
+        goto cleanup;
       }
     }
   }
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup: {
+  c_abstract_http_error_t rel_rc = winhttp_release_tls_handles(ctx);
+  if (rel_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return rel_rc;
+  }
+}
+  return rc;
 }
 
 /**
@@ -771,20 +784,28 @@ http_winhttp_context_free(struct HttpTransportContext *ctx) {
   LOG_DEBUG("http_winhttp_context_free: Entering");
   if (ctx) {
     c_abstract_http_error_t rch;
-    c_abstract_http_error_t trc;
-    WinHttpCloseHandle(ctx->hSession);
-    ctx->hSession = NULL;
+    c_abstract_http_error_t trc = C_ABSTRACT_HTTP_SUCCESS;
+    if (ctx->hSession) {
+      WinHttpCloseHandle(ctx->hSession);
+      ctx->hSession = NULL;
+    }
     rch = http_config_free(&ctx->config);
     if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-      free(ctx);
-      return rch;
+      goto release_winhttp_tls;
     }
+  release_winhttp_tls:;
     trc = winhttp_release_tls_handles(ctx);
     if (trc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(ctx);
+      goto finish_winhttp_free;
+    }
+  finish_winhttp_free:;
+    free(ctx);
+    if (rch != C_ABSTRACT_HTTP_SUCCESS) {
+      return rch;
+    }
+    if (trc != C_ABSTRACT_HTTP_SUCCESS) {
       return trc;
     }
-    free(ctx);
   }
   LOG_DEBUG("http_winhttp_context_free: Exiting");
   return C_ABSTRACT_HTTP_SUCCESS;
@@ -1004,6 +1025,33 @@ NO_DISCARD c_abstract_http_error_t http_winhttp_config_apply(
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
+/**
+ * @brief Free a partially constructed `HttpResponse` on error and percolate
+ * status.
+ * @param res In/out response pointer (cleared to NULL).
+ * @param orig_rc Primary error code preserved when `http_response_free`
+ * succeeds.
+ * @return `http_response_free` error if non-zero, otherwise @p orig_rc.
+ */
+NO_DISCARD static c_abstract_http_error_t
+winhttp_cleanup_failed_res(struct HttpResponse **res,
+                           c_abstract_http_error_t orig_rc) {
+  struct HttpResponse *tmp;
+  c_abstract_http_error_t fr_rc;
+  if (!*res) {
+    return orig_rc;
+  }
+  tmp = *res;
+  *res = NULL;
+  fr_rc = http_response_free(tmp);
+  if (fr_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    free(tmp);
+    return fr_rc;
+  }
+  free(tmp);
+  return orig_rc;
+}
+
 /* Send an HTTP request synchronously using WinHTTP. */
 NO_DISCARD c_abstract_http_error_t
 http_winhttp_send(struct HttpTransportContext *ctx,
@@ -1027,7 +1075,12 @@ http_winhttp_send(struct HttpTransportContext *ctx,
   c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   LOG_DEBUG("http_winhttp_send: Entering");
-  if (!ctx || !ctx->hSession || !req || !res || !req->url) {
+  if (!ctx || !req || !res) {
+    LOG_DEBUG("http_winhttp_send: Error EINVAL");
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  *res = NULL;
+  if (!ctx->hSession || !req->url) {
     LOG_DEBUG("http_winhttp_send: Error EINVAL");
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
@@ -1051,15 +1104,14 @@ http_winhttp_send(struct HttpTransportContext *ctx,
   hostName = (wchar_t *)calloc(wLen + 1, sizeof(wchar_t));
   if (!hostName) {
     LOG_DEBUG("http_winhttp_send: Error ENOMEM (hostName)");
-    free(wUrl);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
   urlPath = (wchar_t *)calloc(wLen + 1, sizeof(wchar_t));
   if (!urlPath) {
     LOG_DEBUG("http_winhttp_send: Error ENOMEM (urlPath)");
-    free(wUrl);
-    free(hostName);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
   urlComp.lpszHostName = hostName;
   urlComp.dwHostNameLength = (DWORD)wLen + 1;
@@ -1246,13 +1298,16 @@ http_winhttp_send(struct HttpTransportContext *ctx,
         goto cleanup;
       }
     } else {
-      char *new_ptr = (char *)realloc(totalBody, totalSize + dwDownloaded + 1);
+      char *new_ptr;
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-      if (g_mock_winhttp_total_body_realloc_fail) {
-        free(new_ptr);
+      if (g_mock_winhttp_total_body_realloc_fail > 0 &&
+          --g_mock_winhttp_total_body_realloc_fail == 0) {
         new_ptr = NULL;
-      }
+      } else
 #endif
+      {
+        new_ptr = (char *)realloc(totalBody, totalSize + dwDownloaded + 1);
+      }
       if (!new_ptr) {
         rc = C_ABSTRACT_HTTP_ERR_NOMEM;
         goto cleanup;
@@ -1318,43 +1373,28 @@ http_winhttp_send(struct HttpTransportContext *ctx,
         }
         {
           char *eq = strchr(cbuf, '=');
-          const char *name = cbuf;
-          const char *val = eq + 1;
-          char *semi = strchr(val, ';');
-          *eq = '\0';
-          if (semi) {
-            *semi = '\0';
-          }
+          if (eq) {
+            const char *name = cbuf;
+            const char *val = eq + 1;
+            char *semi = strchr(val, ';');
+            *eq = '\0';
+            if (semi) {
+              *semi = '\0';
+            }
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-          if (g_mock_winhttp_cookie_set_fail) {
-            LOG_DEBUG("http_winhttp_send: mock http_cookie_jar_set failure");
-          } else
+            if (g_mock_winhttp_cookie_set_fail) {
+              LOG_DEBUG("http_winhttp_send: mock http_cookie_jar_set failure");
+            } else
 #endif
-          {
-            c_abstract_http_error_t cookie_rc =
-                http_cookie_jar_set(ctx->cookie_jar, name, val);
-            if (cookie_rc != C_ABSTRACT_HTTP_SUCCESS) {
-              LOG_DEBUG("http_winhttp_send: http_cookie_jar_set failed with %d",
-                        (int)cookie_rc);
-              free(pwszCookie);
-              free(wUrl);
-              free(wHeaders);
-              free(hostName);
-              free(urlPath);
-              free(readBuf);
-              free(totalBody);
-              if (*res) {
-                struct HttpResponse *tmp_r = *res;
-                c_abstract_http_error_t fr_rc;
-                *res = NULL;
-                fr_rc = http_response_free(tmp_r);
-                if (fr_rc != C_ABSTRACT_HTTP_SUCCESS) {
-                  free(tmp_r);
-                  return fr_rc;
-                }
-                free(tmp_r);
+            {
+              rc = http_cookie_jar_set(ctx->cookie_jar, name, val);
+              if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+                LOG_DEBUG(
+                    "http_winhttp_send: http_cookie_jar_set failed with %d",
+                    (int)rc);
+                free(pwszCookie);
+                goto cleanup;
               }
-              return cookie_rc;
             }
           }
         }
@@ -1373,56 +1413,38 @@ http_winhttp_send(struct HttpTransportContext *ctx,
   totalBody = NULL;
 
 cleanup: {
-  c_abstract_http_error_t close_req_rc;
-  c_abstract_http_error_t close_conn_rc;
-  close_req_rc = safe_close_handle(&hRequest);
-  if (close_req_rc != C_ABSTRACT_HTTP_SUCCESS) {
-    close_conn_rc = safe_close_handle(&hConnect);
-    if (close_conn_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(wUrl);
-      free(wHeaders);
-      free(hostName);
-      free(urlPath);
-      free(readBuf);
-      free(totalBody);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rc;
-      }
-      return close_conn_rc;
+  c_abstract_http_error_t saved_rc = rc;
+
+  rc = safe_close_handle(&hRequest);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    if (saved_rc == C_ABSTRACT_HTTP_SUCCESS) {
+      saved_rc = rc;
     }
-    free(wUrl);
-    free(wHeaders);
-    free(hostName);
-    free(urlPath);
-    free(readBuf);
-    free(totalBody);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
-    }
-    return close_req_rc;
+    goto close_winhttp_conn;
   }
-  close_conn_rc = safe_close_handle(&hConnect);
-  if (close_conn_rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(wUrl);
-    free(wHeaders);
-    free(hostName);
-    free(urlPath);
-    free(readBuf);
-    free(totalBody);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+close_winhttp_conn:;
+  rc = safe_close_handle(&hConnect);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    if (saved_rc == C_ABSTRACT_HTTP_SUCCESS) {
+      saved_rc = rc;
     }
-    return close_conn_rc;
+    goto free_winhttp_bufs;
   }
-}
+free_winhttp_bufs:;
+  if (saved_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    rc = saved_rc;
+  }
   free(wUrl);
   free(wHeaders);
   free(hostName);
   free(urlPath);
   free(readBuf);
   free(totalBody);
-
-  return rc;
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return winhttp_cleanup_failed_res(res, rc);
+  }
+}
+  return C_ABSTRACT_HTTP_SUCCESS;
 }
 
 /** @brief Per-request state machine driven by `WINHTTP_STATUS_CALLBACK` */
@@ -1698,26 +1720,25 @@ static void winhttp_status_callback(HINTERNET hInternet,
 NO_DISCARD static c_abstract_http_error_t winhttp_submit_async_slot(
     struct HttpTransportContext *ctx, struct ModalityEventLoop *loop,
     const struct HttpRequest *req, struct HttpFuture *future) {
-  struct WinHttpAsyncSlot *slot;
+  struct WinHttpAsyncSlot *slot = NULL;
   URL_COMPONENTS urlComp;
   wchar_t *wUrl = NULL;
   wchar_t *hostName = NULL;
   wchar_t *urlPath = NULL;
   const wchar_t *wmethod = NULL;
   size_t wLen = 0;
-  size_t cap;
-  c_abstract_http_error_t rc;
+  size_t cap = 0;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   if (!req || !req->url) {
-    future->response = NULL;
-    future->error_code = C_ABSTRACT_HTTP_ERR_INVAL;
-    future->is_ready = 1;
-    return C_ABSTRACT_HTTP_ERR_INVAL;
+    rc = C_ABSTRACT_HTTP_ERR_INVAL;
+    goto cleanup;
   }
 
   slot = (struct WinHttpAsyncSlot *)calloc(1, sizeof(*slot));
   if (!slot) {
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
   slot->ctx = ctx;
   slot->loop = loop;
@@ -1728,8 +1749,8 @@ NO_DISCARD static c_abstract_http_error_t winhttp_submit_async_slot(
       L"c_abstract_http/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
   if (!slot->hAsyncSession) {
-    free(slot);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
   if (ctx->config.timeout_ms > 0 || ctx->config.connect_timeout_ms > 0 ||
       ctx->config.read_timeout_ms > 0 || ctx->config.write_timeout_ms > 0) {
@@ -1760,16 +1781,12 @@ NO_DISCARD static c_abstract_http_error_t winhttp_submit_async_slot(
   cap = strlen(req->url) + 1;
   wUrl = (wchar_t *)malloc(cap * sizeof(wchar_t));
   if (!wUrl) {
-    WinHttpCloseHandle(slot->hAsyncSession);
-    free(slot);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
   rc = ascii_to_wide(req->url, wUrl, cap, &wLen);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(wUrl);
-    WinHttpCloseHandle(slot->hAsyncSession);
-    free(slot);
-    return rc;
+    goto cleanup;
   }
 
   memset(&urlComp, 0, sizeof(urlComp));
@@ -1777,12 +1794,8 @@ NO_DISCARD static c_abstract_http_error_t winhttp_submit_async_slot(
   hostName = (wchar_t *)calloc(wLen + 1, sizeof(wchar_t));
   urlPath = (wchar_t *)calloc(wLen + 1, sizeof(wchar_t));
   if (!hostName || !urlPath) {
-    free(wUrl);
-    free(hostName);
-    free(urlPath);
-    WinHttpCloseHandle(slot->hAsyncSession);
-    free(slot);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
   urlComp.lpszHostName = hostName;
   urlComp.dwHostNameLength = (DWORD)wLen + 1;
@@ -1790,35 +1803,19 @@ NO_DISCARD static c_abstract_http_error_t winhttp_submit_async_slot(
   urlComp.dwUrlPathLength = (DWORD)wLen + 1;
 
   if (!WinHttpCrackUrl(wUrl, (DWORD)wcslen(wUrl), 0, &urlComp)) {
-    free(wUrl);
-    free(hostName);
-    free(urlPath);
-    WinHttpCloseHandle(slot->hAsyncSession);
-    free(slot);
-    return C_ABSTRACT_HTTP_ERR_INVAL;
+    rc = C_ABSTRACT_HTTP_ERR_INVAL;
+    goto cleanup;
   }
 
   slot->hConnect = WinHttpConnect(slot->hAsyncSession, urlComp.lpszHostName,
                                   (INTERNET_PORT)urlComp.nPort, 0);
   rc = method_to_wide(req->method, &wmethod);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(wUrl);
-    free(hostName);
-    free(urlPath);
-    if (slot->hConnect) {
-      WinHttpCloseHandle(slot->hConnect);
-    }
-    WinHttpCloseHandle(slot->hAsyncSession);
-    free(slot);
-    return rc;
+    goto cleanup;
   }
   if (!slot->hConnect) {
-    free(wUrl);
-    free(hostName);
-    free(urlPath);
-    WinHttpCloseHandle(slot->hAsyncSession);
-    free(slot);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
 
   slot->is_https = (urlComp.nScheme == INTERNET_SCHEME_HTTPS) ? 1 : 0;
@@ -1826,13 +1823,14 @@ NO_DISCARD static c_abstract_http_error_t winhttp_submit_async_slot(
       slot->hConnect, wmethod, urlComp.lpszUrlPath, NULL, WINHTTP_NO_REFERER,
       WINHTTP_DEFAULT_ACCEPT_TYPES, slot->is_https ? WINHTTP_FLAG_SECURE : 0);
   free(wUrl);
+  wUrl = NULL;
   free(hostName);
+  hostName = NULL;
   free(urlPath);
+  urlPath = NULL;
   if (!slot->hRequest) {
-    WinHttpCloseHandle(slot->hConnect);
-    WinHttpCloseHandle(slot->hAsyncSession);
-    free(slot);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
 
   if (ctx->security_flags != 0) {
@@ -1843,11 +1841,8 @@ NO_DISCARD static c_abstract_http_error_t winhttp_submit_async_slot(
     if (!WinHttpSetOption(slot->hRequest, WINHTTP_OPTION_CLIENT_CERT_CONTEXT,
                           ctx->client_cert_ctx,
                           (DWORD)sizeof(CAH_CERT_CONTEXT))) {
-      WinHttpCloseHandle(slot->hRequest);
-      WinHttpCloseHandle(slot->hConnect);
-      WinHttpCloseHandle(slot->hAsyncSession);
-      free(slot);
-      return C_ABSTRACT_HTTP_ERR_ACCES;
+      rc = C_ABSTRACT_HTTP_ERR_ACCES;
+      goto cleanup;
     }
   }
   if (ctx->disable_redirects) {
@@ -1858,11 +1853,7 @@ NO_DISCARD static c_abstract_http_error_t winhttp_submit_async_slot(
 
   rc = headers_to_wide_block(&req->headers, &slot->wHeaders);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    WinHttpCloseHandle(slot->hRequest);
-    WinHttpCloseHandle(slot->hConnect);
-    WinHttpCloseHandle(slot->hAsyncSession);
-    free(slot);
-    return rc;
+    goto cleanup;
   }
   if (slot->wHeaders) {
     WinHttpAddRequestHeaders(slot->hRequest, slot->wHeaders, (DWORD)-1L,
@@ -1872,12 +1863,8 @@ NO_DISCARD static c_abstract_http_error_t winhttp_submit_async_slot(
   if (WinHttpSetStatusCallback(slot->hRequest, winhttp_status_callback,
                                WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS,
                                0) == WINHTTP_INVALID_STATUS_CALLBACK) {
-    free(slot->wHeaders);
-    WinHttpCloseHandle(slot->hRequest);
-    WinHttpCloseHandle(slot->hConnect);
-    WinHttpCloseHandle(slot->hAsyncSession);
-    free(slot);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
 
   if (!WinHttpSendRequest(
@@ -1890,6 +1877,28 @@ NO_DISCARD static c_abstract_http_error_t winhttp_submit_async_slot(
     return winhttp_async_complete(slot, C_ABSTRACT_HTTP_ERR_IO);
   }
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  free(wUrl);
+  free(hostName);
+  free(urlPath);
+  if (slot) {
+    free(slot->wHeaders);
+    if (slot->hRequest) {
+      WinHttpCloseHandle(slot->hRequest);
+    }
+    if (slot->hConnect) {
+      WinHttpCloseHandle(slot->hConnect);
+    }
+    if (slot->hAsyncSession) {
+      WinHttpCloseHandle(slot->hAsyncSession);
+    }
+    free(slot);
+  }
+  future->response = NULL;
+  future->error_code = (int)rc;
+  future->is_ready = 1;
+  return rc;
 }
 
 /* Send multiple HTTP requests asynchronously via WINHTTP_STATUS_CALLBACK +
@@ -1902,6 +1911,12 @@ NO_DISCARD c_abstract_http_error_t http_winhttp_send_multi(
   if (!ctx || !multi || !futures) {
     LOG_DEBUG("http_winhttp_send_multi: Error EINVAL");
     return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  if (multi->count == 0) {
+    if (loop) {
+      return http_loop_wakeup(loop);
+    }
+    return C_ABSTRACT_HTTP_SUCCESS;
   }
 
   for (i = 0; i < multi->count; ++i) {

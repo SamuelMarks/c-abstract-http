@@ -840,7 +840,7 @@ TEST test_msh3_fault_injection_and_multi(void) {
   g_mock_response_free_fail = 0;
   g_mock_msh3_send_fail = 0;
 
-  /* Systematic OOM sweep across send + multipart send */
+  /* Systematic OOM sweep across send + streaming upload chunks + multipart */
   for (step = 0; step <= 40; ++step) {
     c_abstract_http_error_t oom_rc;
     g_mock_alloc_fail = 1;
@@ -853,6 +853,37 @@ TEST test_msh3_fault_injection_and_multi(void) {
       res = NULL;
       break;
     }
+  }
+
+  /* Streaming read_chunk heap-chunk OOM sweep (chunk 1 & chunk 2 malloc) */
+  {
+    struct msh3_chunk_test_state up_st;
+    int stream_ok = 0;
+    req.method = HTTP_POST;
+    req.read_chunk = msh3_test_read_cb;
+    req.read_chunk_user_data = &up_st;
+    for (step = 0; step <= 45; ++step) {
+      c_abstract_http_error_t oom_rc;
+      memset(&up_st, 0, sizeof(up_st));
+      g_mock_alloc_fail = 1;
+      g_mock_alloc_count = step;
+      oom_rc = http_msh3_send(ctx, &req, &res);
+      g_mock_alloc_fail = 0;
+      g_mock_alloc_count = 0;
+      if (oom_rc == C_ABSTRACT_HTTP_SUCCESS) {
+        stream_ok = 1;
+        ASSERT_EQ(8U, res->body_len);
+        ASSERT_STR_EQ("partpart", (const char *)res->body);
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
+        free(res);
+        res = NULL;
+        break;
+      }
+    }
+    ASSERT_EQ(1, stream_ok);
+    req.method = HTTP_GET;
+    req.read_chunk = NULL;
+    req.read_chunk_user_data = NULL;
   }
 
   /* Multipart OOM sweep */

@@ -6,17 +6,17 @@ c-abstract-http
 [![Test Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen.svg)](#)
 [![Doc Coverage](https://img.shields.io/badge/docs-100%25-brightgreen.svg)](#)
 
-A zero-GUI, cross-platform, strict ISO C89 (ANSI C / C90) abstract networking and HTTP client library. `c-abstract-http` provides a unified Abstract Network Interface (ANI) over native OS networking stacks, asynchronous event loops, and modern HTTP/3 QUIC engines, with **6** implemented HTTP/3-capable C transports (`libcurl`, `lsquic`, `msh3`, `nghttp3`, `picoquic`, `xquic`) alongside native OS (`WinHTTP`, `WinINet`, Apple `NSURLSession`/`CFNetwork`), evented (`libevent`, `libsoup3`, `libuv`, `libfetch`), WebAssembly (`Emscripten Fetch`), and raw-socket backends.
+A zero-GUI, cross-platform, strict ISO C89 (ANSI C / C90) abstract networking and HTTP client library. `c-abstract-http` provides a unified Abstract Network Interface (ANI) over native OS networking stacks, asynchronous event loops, and modern HTTP/3 QUIC engines, with **6** dedicated HTTP/3-capable C transports (`libcurl`, `lsquic`, `msh3`, `nghttp3`, `picoquic`, `xquic`) alongside native OS (`WinHTTP`, `WinINet`, Apple `NSURLSession`/`CFNetwork`), evented and BSD C libraries (`libevent`, `libsoup3`, `libuv`, `libfetch`), WebAssembly (`Emscripten Fetch`), and raw-socket backends (**15** transports total).
 
 ## Key Features
 
-- **Strict C89 Portability**: Compiles cleanly on MSVC 2005 through 2026, GCC, Clang, MinGW, Cygwin, Emscripten, and OpenWatcom (MS-DOS) using C89 `int` booleans (zero `<stdbool.h>`, zero `<windows.h>`), guarded POSIX/C99 header shims (`<stdint.h>`, `<unistd.h>`), MSVC Safe CRT (`sprintf_s`, `strcpy_s`), and portable format macros (`SIZE_T_FMT`, `C_ABSTRACT_HTTP_NUM_FORMAT`).
-- **Seamless C++ Interop**: Universal `extern "C"` guards across all **30** public headers in `include/c_abstract_http/`.
-- **Strict Enum Error Percolation**: Every non-math, non-void public and internal function is annotated with `NO_DISCARD` (`warn_unused_result` / `_Check_return_`) and returns `c_abstract_http_error_t`, passing output values via pointer parameters.
-- **Native Execution Modalities**: Supports synchronous blocking, asynchronous event-loop (`select` / `epoll` / `kqueue` / IOCP fallback), thread-pool, cooperative greenthread/coroutine (`ucontext` / Win32 Fibers), publish/subscribe actor message-bus, and child-process IPC modalities, plus optional `c-multiplatform` (`cmp`) integration.
-- **Built-in WebSockets & SSE**: C89 state-machine streaming for RFC 6455 WebSockets (`http_ws.h`, with standalone C89 SHA-1/Base64 handshake signing in `crypto_utils.c`) and W3C Server-Sent Events (`http_sse.h`), supporting both synchronous blocking read loops and asynchronous non-blocking chunk dispatch.
+- **Strict C89 Portability**: Compiles cleanly on MSVC 2005 through 2026, GCC, Clang, MinGW, Cygwin, Emscripten, and OpenWatcom (16-bit and 32-bit MS-DOS) using C89 `int` booleans (zero `<stdbool.h>`, zero `<windows.h>`), guarded POSIX/C99 header shims (`<stdint.h>`, `<unistd.h>`), MSVC Safe CRT (`sprintf_s`, `strcpy_s`), and portable format macros (`SIZE_T_FMT`, `C_ABSTRACT_HTTP_NUM_FORMAT`).
+- **Seamless C++ Interop**: Universal `extern "C"` guards across all **31** public headers in `include/c_abstract_http/`.
+- **Strict Enum Error Percolation**: Every non-math, non-void public and internal function, callback `typedef`, and hook pointer is annotated with `NO_DISCARD` / `NO_DISCARD_FN_PTR` (`warn_unused_result` / `_Check_return_` / `[[nodiscard]]`) and returns `c_abstract_http_error_t`, passing output values via pointer parameters.
+- **Native Execution Modalities**: Supports synchronous blocking, asynchronous event-loop (`select` / `epoll` / `kqueue` / `WSAPoll`+IOCP), thread-pool, cooperative greenthread/coroutine (`ucontext` / Win32 Fibers), publish/subscribe actor message-bus, and child-process IPC modalities, plus optional `c-multiplatform` (`cmp`) integration.
+- **Built-in WebSockets & SSE**: C89 state-machine streaming for RFC 6455 WebSockets (`http_ws.h`, with standalone C89 SHA-1/SHA-256/Base64 handshake signing and SPKI pinning in `crypto_utils.c`, full-duplex upgraded non-blocking `ModalityEventLoop` sockets, and pluggable `wss://` TLS hooks) and WHATWG / W3C Server-Sent Events (`http_sse.h`), supporting both synchronous blocking read loops and asynchronous non-blocking dispatch.
 - **STB-Style Single-Header Mode**: Optional `INTERFACE` target (`-DC_ABSTRACT_HTTP_HEADER_ONLY=ON`) supporting `#define C_ABSTRACT_HTTP_IMPLEMENTATION` before `#include <c_abstract_http/c_abstract_http.h>`.
-- **First-Party C89 Dependencies**: Automatically resolves [`c89stringutils`](https://github.com/offscale/c89stringutils) and [`c-fs`](https://github.com/SamuelMarks/c-fs) (`master`) via CMake `FetchContent_MakeAvailable` when not pre-installed.
+- **First-Party C89 Dependencies**: Automatically resolves [`c89stringutils`](https://github.com/offscale/c89stringutils) (`master`) and [`c-fs`](https://github.com/SamuelMarks/c-fs) (`master`), checking local sibling checkouts (`../c89stringutils`, `../c-fs`) first with fallback to GitHub via CMake `FetchContent_MakeAvailable`.
 
 ## Supported Platforms & Transports
 
@@ -25,18 +25,18 @@ A zero-GUI, cross-platform, strict ISO C89 (ANSI C / C90) abstract networking an
 - **macOS & iOS**: macOS 10.10+ and iOS (Intel & Apple Silicon)
 - **Linux & BSD**: glibc, musl (Alpine), FreeBSD, NetBSD, OpenBSD
 - **WebAssembly**: Emscripten (`wasm32`)
-- **Retro / Embedded**: MS-DOS (OpenWatcom) and minimal POSIX environments
+- **Retro / Embedded**: MS-DOS / FreeDOS (16-bit & 32-bit OpenWatcom) and minimal POSIX environments
 
 ### Default OS / Platform Transports
 When no explicit `-DC_ABSTRACT_HTTP_USE_*` backend override is set, CMake selects the native platform transport:
 - **Windows (`WIN32`)**: `WinHTTP` (`http_winhttp.c`) by default; `WinINet` (`http_wininet.c`) on legacy MSVC (`_MSC_VER < 1600`) or when `-DC_ABSTRACT_HTTP_USE_WININET=ON`.
-- **macOS & iOS (`APPLE` with Clang)**: Apple `CFNetwork` / modern `NSURLSession` pure-C Objective-C runtime bridge (`http_apple.c`; `NSURLSession` auto-enabled on `MACOSX_DEPLOYMENT_TARGET >= 10.11` or via `-DC_ABSTRACT_HTTP_APPLE_USE_NSURLSESSION=ON`).
+- **macOS & iOS (`APPLE` with Clang)**: Apple `CFNetwork` / modern `NSURLSession` pure-C Objective-C runtime bridge (`http_apple.c`; `NSURLSession` auto-enabled on `MACOSX_DEPLOYMENT_TARGET >= 10.11` or via `-DC_ABSTRACT_HTTP_APPLE_USE_NSURLSESSION=ON`, and selectable per context on `< 10.11` via `http_apple_set_use_nsurlsession`).
 - **WebAssembly (`EMSCRIPTEN`)**: Emscripten Fetch API (`http_wasm.c`).
 - **MS-DOS (`CMAKE_SYSTEM_NAME=DOS`)**: Raw TCP HTTP/1.1 client (`http_raw.c`, with optional Watt-32 TCP/IP via `-DC_ABSTRACT_HTTP_DOS_WATT32=ON`).
-- **Linux, BSD, POSIX (and Android NDK)**: `libcurl` (`http_curl.c`).
+- **Linux, BSD, POSIX (and Android NDK / non-Clang macOS)**: `libcurl` (`http_curl.c`).
 
 ### Explicit Transport Overrides
-Any platform default can be overridden at CMake configure time:
+On non-Emscripten targets, any platform default can be overridden at CMake configure time:
 - `-DC_ABSTRACT_HTTP_USE_MSH3=ON` — Microsoft `msh3` (`msquic` HTTP/3) (`http_msh3.c`)
 - `-DC_ABSTRACT_HTTP_USE_PICOQUIC=ON` — Private Octopus `picoquic` HTTP/3 (`http_picoquic.c`)
 - `-DC_ABSTRACT_HTTP_USE_XQUIC=ON` — Alibaba `xquic` HTTP/3 (`http_xquic.c`)
@@ -51,7 +51,7 @@ Any platform default can be overridden at CMake configure time:
 - `-DC_ABSTRACT_HTTP_DOS_WATT32=ON` — Enable Watt-32 (`<tcp.h>`) BSD sockets on MS-DOS / FreeDOS (`http_raw.c`)
 
 ### Cryptography & TLS Linkage Options
-Optional `-DC_ABSTRACT_HTTP_USE_<CRYPTO>=ON` flags resolve and link a specific TLS/cryptography stack (mapping `OPENSSL`/`BORINGSSL`/`LIBRESSL`, `MBEDTLS`, `WOLFSSL`, `BEARSSL`, `GNUTLS`, `SCHANNEL`, and `COMMONCRYPTO` downward into `libcurl` when building `curl` from source, and providing built-in raw-socket TLS hooks for `OPENSSL`/`BORINGSSL`/`LIBRESSL`/`WOLFSSL`, `MBEDTLS`, and `GNUTLS`):
+Optional `-DC_ABSTRACT_HTTP_USE_<CRYPTO>=ON` flags resolve and link a specific TLS/cryptography stack — mapping `OPENSSL`/`BORINGSSL`/`LIBRESSL`, `MBEDTLS`, `WOLFSSL`, `BEARSSL`, `GNUTLS`, `SCHANNEL`, and `COMMONCRYPTO` downward into `libcurl` when building `curl` from source, providing built-in raw-socket and `wss://` WebSocket TLS hooks (`OPENSSL`/`BORINGSSL`/`LIBRESSL`/`WOLFSSL`, `MBEDTLS`, `GNUTLS`), and wiring TLS framing for `libuv`, `libevent`, and `nghttp3`:
 - **OpenSSL / Forks**: `OPENSSL`, `BORINGSSL`, `LIBRESSL`
 - **Lightweight / Embedded**: `MBEDTLS`, `WOLFSSL`, `BEARSSL`
 - **Cloud / Modern**: `S2N`, `GNUTLS`, `BOTAN`
@@ -60,9 +60,9 @@ Optional `-DC_ABSTRACT_HTTP_USE_<CRYPTO>=ON` flags resolve and link a specific T
 ## Core Capabilities
 
 - **Streaming Modalities**: WebSockets (`http_ws.h`) and Server-Sent Events (`http_sse.h`) with configurable frame and line limits (`C_ABSTRACT_HTTP_WS_MAX_FRAME_SIZE`, `C_ABSTRACT_HTTP_SSE_MAX_LINE_SIZE`) and LibFuzzer harnesses (`fuzz_ws`, `fuzz_sse`).
-- **Multipart Form-Data**: RFC 7578 `multipart/form-data` builder (`http_request_add_part`, `http_request_add_part_header_last`, `http_request_flatten_parts`).
-- **Authentication & OAuth2**: Helpers for Bearer tokens, Basic auth, OAuth2 Client Credentials, Password, Refresh Token, and Authorization Code grants (`http_types.h`).
-- **Resilience & Security**: Configurable connect/read timeouts, retry policies, cookie jars (`HttpCookieJar`), HTTP/SOCKS proxy configuration, TLS version pinning (`HttpTlsVersion`), custom CA bundles, and certificate pinning.
+- **Multipart Form-Data & `c-fs` Filesystem Helpers**: RFC 7578 `multipart/form-data` builder (`http_request_add_part`, `http_request_add_part_file`, `http_request_add_part_header_last`, `http_request_flatten_parts`), atomic & parent-directory-creating response downloads (`http_response_save_to_file`, `http_response_save_to_file_ex`), Netscape cookie-jar file persistence (`http_cookie_jar_save_file`, `http_cookie_jar_load_file`), TLS path validation/canonicalization (`http_config_validate_tls_paths`), and portable UTF-8 path/file utilities (`http_fs_normalize_path`, `http_fs_read_file`, `http_fs_write_file`, `http_fs_remove_all`) in `http_fs.h`.
+- **Authentication & OAuth2**: Helpers for Bearer tokens, Basic auth, OAuth2 Client Credentials, Password, Refresh Token, Authorization Code + PKCE (`http_oauth2_build_authorization_url`), Device Authorization (`RFC 8628`), JWT Bearer (`RFC 7523`), Token Introspection (`RFC 7662`), Token Revocation (`RFC 7009`), and synchronous localhost loopback callback interception (`http_oauth2_localhost_intercept`) in `http_types.h`.
+- **Resilience & Security**: Configurable connect/read/write timeouts, HTTP/1.1 keep-alive connection pooling (`keep_alive_enabled`, `keep_alive_idle_ms`, `max_idle_conns`), retry/backoff policies (`Retry-After`), RFC 6265 cookie jars (`HttpCookieJar`), HTTP/SOCKS proxy configuration, TLS & HTTP version bitmasks (`HttpTlsVersion`, `HttpVersion`), custom CA files and in-memory CA buffers, mTLS client certificates, SHA-256 SPKI certificate pinning, streaming request uploads (`read_chunk`), transfer progress callbacks (`on_progress`), and cooperative cancellation (`cancel_token`, `http_future_cancel`).
 
 ## Building & Testing
 
@@ -110,6 +110,8 @@ cmake --build build
 | `C_ABSTRACT_HTTP_USE_WININET` | `OFF` | Use Windows `WinINet` backend (auto-enabled on MSVC < 2010) |
 | `C_ABSTRACT_HTTP_APPLE_USE_NSURLSESSION` | `OFF` | Force Apple `NSURLSession` C-bridge (`http_apple.c`) |
 | `C_ABSTRACT_HTTP_DOS_WATT32` | `OFF` | Enable Watt-32 TCP/IP stack for MS-DOS builds |
+| `WATT32_INCLUDE_DIR` | `""` | Optional Watt-32 header include directory for MS-DOS builds |
+| `WATT32_LIBRARY` | `""` | Optional Watt-32 library path (defaults to `wattcpwf` when unset) |
 | **Streaming & Integration** | | |
 | `C_ABSTRACT_HTTP_ENABLE_WEBSOCKETS` | `ON` | Build RFC 6455 WebSocket layer (`http_ws.c`, `crypto_utils.c`) |
 | `C_ABSTRACT_HTTP_ENABLE_SSE` | `ON` | Build Server-Sent Events layer (`http_sse.c`) |
@@ -119,26 +121,28 @@ cmake --build build
 | **Toolchain, Runtime & Packaging** | | |
 | `C_ABSTRACT_HTTP_HEADER_ONLY` | `OFF` | Expose `c-abstract-http` as an `INTERFACE` single-header target |
 | `BUILD_SHARED_LIBS` | `OFF` | Build `c-abstract-http` as a shared library (`.dll` / `.so` / `.dylib`) |
+| `C_ABSTRACT_HTTP_INSTALL` | `ON` *(top-level)* | Generate `install()` rules for `c-abstract-http` |
 | `C_ABSTRACT_HTTP_CRT_LINKAGE` | `Shared` | MSVC CRT linkage (`Shared` `/MD` or `Static` `/MT`) |
-| `C_ABSTRACT_HTTP_CHARSET` | `Unicode` | Windows character set (`Unicode` or `ANSI`) |
+| `C_ABSTRACT_HTTP_CHARSET` | `Unicode` | Windows character set (`Unicode`, `ANSI`, or `MBCS`) |
 | `C_ABSTRACT_HTTP_THREADING` | `Multi-threaded` | Concurrency mode (`Multi-threaded` or `Single-threaded`) |
 | `C_ABSTRACT_HTTP_LTO` | `OFF` | Enable Link-Time / Interprocedural Optimization |
-| `C_ABSTRACT_HTTP_MSVC_RTC` | `""` | MSVC runtime checks (`""`, `RTC1`, `RTCs`, `RTCu`) |
+| `C_ABSTRACT_HTTP_MSVC_RTC` | `""` | MSVC runtime checks (`""`, `RTC1`, `RTCs`, `RTCu`, or `OFF`) |
 | `TRY_SYS_LIB` | `ON` | Try `find_package` before falling back to `FetchContent` |
 | **Cryptography Linkage** | | |
-| `C_ABSTRACT_HTTP_USE_OPENSSL` | `OFF` | Link OpenSSL (enables `CURL_USE_OPENSSL` and raw/libevent/libuv TLS) |
-| `C_ABSTRACT_HTTP_USE_MBEDTLS` | `OFF` | Link MbedTLS (enables `CURL_USE_MBEDTLS` and raw/libuv TLS) |
-| `C_ABSTRACT_HTTP_USE_WOLFSSL` | `OFF` | Link wolfSSL (enables `CURL_USE_WOLFSSL` and raw TLS) |
-| `C_ABSTRACT_HTTP_USE_BORINGSSL` | `OFF` | Link BoringSSL (enables `CURL_USE_OPENSSL` and raw/libevent/libuv TLS) |
-| `C_ABSTRACT_HTTP_USE_LIBRESSL` | `OFF` | Link LibreSSL (enables `CURL_USE_OPENSSL` and raw/libevent/libuv TLS) |
+| `C_ABSTRACT_HTTP_USE_OPENSSL` | `OFF` | Link OpenSSL (enables `CURL_USE_OPENSSL` and `raw`/`ws`/`libevent`/`libuv`/`nghttp3` TLS) |
+| `C_ABSTRACT_HTTP_USE_MBEDTLS` | `OFF` | Link MbedTLS (enables `CURL_USE_MBEDTLS` and `raw`/`ws`/`libuv`/`libevent` TLS) |
+| `C_ABSTRACT_HTTP_USE_WOLFSSL` | `OFF` | Link wolfSSL (enables `CURL_USE_WOLFSSL` and `raw`/`ws`/`libevent`/`libuv`/`nghttp3` TLS) |
+| `C_ABSTRACT_HTTP_USE_BORINGSSL` | `OFF` | Link BoringSSL (enables `CURL_USE_OPENSSL` and `raw`/`ws`/`libevent`/`libuv`/`nghttp3` TLS) |
+| `C_ABSTRACT_HTTP_USE_LIBRESSL` | `OFF` | Link LibreSSL (enables `CURL_USE_OPENSSL` and `raw`/`ws`/`libevent`/`libuv` TLS) |
 | `C_ABSTRACT_HTTP_USE_S2N` | `OFF` | Link AWS `s2n-tls` |
 | `C_ABSTRACT_HTTP_USE_BEARSSL` | `OFF` | Link BearSSL (and enable `CURL_USE_BEARSSL` when building curl) |
-| `C_ABSTRACT_HTTP_USE_GNUTLS` | `OFF` | Link GnuTLS (enables `CURL_USE_GNUTLS` and raw TLS) |
+| `C_ABSTRACT_HTTP_USE_GNUTLS` | `OFF` | Link GnuTLS (enables `CURL_USE_GNUTLS` and `raw`/`ws`/`nghttp3` TLS) |
 | `C_ABSTRACT_HTTP_USE_BOTAN` | `OFF` | Link Botan |
 | `C_ABSTRACT_HTTP_USE_SCHANNEL` | `OFF` | Use Windows Schannel (`CURL_USE_SCHANNEL`) |
 | `C_ABSTRACT_HTTP_USE_COMMONCRYPTO` | `OFF` | Link Apple Security / SecureTransport (`CURL_USE_SECTRANSP`) |
-| `C_ABSTRACT_HTTP_USE_WINCRYPT` | `OFF` | Link Windows `crypt32` |
+| `C_ABSTRACT_HTTP_USE_WINCRYPT` | `OFF` | Link Windows `crypt32` and `bcrypt` |
 | **Testing, Coverage & Sanitizers** | | |
+| `C_ABSTRACT_HTTP_BUILD_TESTING` | `ON` *(top-level)* | Master toggle to enable `c-abstract-http` test targets |
 | `BUILD_TESTING_c-abstract-http` | `ON` *(top-level)* | Build `greatest.h` unit, integration, and OOM test suites |
 | `C_ABSTRACT_HTTP_ENABLE_COVERAGE` | `OFF` | Enable `--coverage` instrumentation (`gcov` / `gcovr`) |
 | `C_ABSTRACT_HTTP_ENABLE_FUZZING` | `OFF` | Build LibFuzzer targets (`fuzz_ws`, `fuzz_sse`) |

@@ -24,8 +24,19 @@ TEST test_transport_factory(void) {
 
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, transport_factory_init_client(NULL));
 
+  client.thread_pool = (struct AbstractHttpThreadPool *)(size_t)0x1234;
+  client.loop = (struct ModalityEventLoop *)(size_t)0x5678;
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, transport_factory_init_client(&client));
   ASSERT(client.send != NULL);
+  ASSERT(client.send_multi != NULL);
+  ASSERT_EQ((struct AbstractHttpThreadPool *)(size_t)0x1234,
+            client.thread_pool);
+  ASSERT_EQ((struct ModalityEventLoop *)(size_t)0x5678, client.loop);
+  client.thread_pool = NULL;
+  client.loop = NULL;
+
+  /* Double init must be rejected without leaking existing transport context */
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, transport_factory_init_client(&client));
 
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, transport_factory_cleanup_client(NULL));
 #if defined(C_ABSTRACT_HTTP_USE_APPLE)
@@ -39,6 +50,8 @@ TEST test_transport_factory(void) {
 #endif
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, transport_factory_cleanup_client(&client));
   ASSERT(client.transport == NULL);
+  ASSERT(client.send == NULL);
+  ASSERT(client.send_multi == NULL);
 
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
             transport_factory_cleanup_client(

@@ -87,21 +87,21 @@ static int math_fetch_strcasecmp(const char *a, const char *b) {
 }
 
 /**
- * @brief Map a libfetch error code to `c_abstract_http_error_t`.
+ * @brief Map a libfetch error code to an integer `c_abstract_http_error_t`.
  * @param err Libfetch error code.
- * @return Corresponding `c_abstract_http_error_t` value.
+ * @return Corresponding `c_abstract_http_error_t` value as `int`.
  */
-NO_DISCARD static c_abstract_http_error_t fetch_map_err_code(int err) {
+static int math_fetch_map_err_code(int err) {
   switch (err) {
   case FETCH_TIMEOUT:
-    return C_ABSTRACT_HTTP_ERR_TIMEOUT;
+    return (int)C_ABSTRACT_HTTP_ERR_TIMEOUT;
   case FETCH_MEMORY:
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    return (int)C_ABSTRACT_HTTP_ERR_NOMEM;
   case FETCH_DOWN:
   case FETCH_NETWORK:
   case FETCH_RESOLV:
   default:
-    return C_ABSTRACT_HTTP_ERR_IO;
+    return (int)C_ABSTRACT_HTTP_ERR_IO;
   }
 }
 
@@ -572,6 +572,31 @@ fetch_apply_env_batch(const struct fetch_env_pair *pairs, size_t count) {
 }
 
 /**
+ * @brief Unconditionally clear a table of BSD `libfetch` environment variables,
+ * accumulating the first error encountered across all entries.
+ * @param pairs Array of key/NULL environment entries to clear.
+ * @param count Number of entries in @p pairs.
+ * @return C_ABSTRACT_HTTP_SUCCESS or first observed error enum.
+ */
+NO_DISCARD static c_abstract_http_error_t
+fetch_clear_env_batch(const struct fetch_env_pair *pairs, size_t count) {
+  size_t i;
+  c_abstract_http_error_t first_err = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+  for (i = 0; i < count; ++i) {
+    rc = fetch_apply_env_var(pairs[i].name, pairs[i].val);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      if (first_err == C_ABSTRACT_HTTP_SUCCESS) {
+        first_err = rc;
+      }
+      goto next_fetch_clear_env;
+    }
+  next_fetch_clear_env:;
+  }
+  return (first_err != C_ABSTRACT_HTTP_SUCCESS) ? first_err : rc;
+}
+
+/**
  * @brief Extract authority hostname from an `http://` or `https://` URL.
  * @param url Input URL string.
  * @param out_host Destination buffer.
@@ -728,13 +753,24 @@ NO_DISCARD static c_abstract_http_error_t
 fetch_open_stream(struct HttpTransportContext *ctx,
                   const struct HttpRequest *req, FILE **out_fp,
                   struct HttpResponse **out_res) {
-  struct url *u;
-  FILE *f;
+  struct url *u = NULL;
+  FILE *f = NULL;
   const char *method_str = "GET";
   const char *body_ptr = NULL;
   char *upload_body = NULL;
+  char *jar_cookie = NULL;
   struct HttpResponse *new_res = NULL;
-  c_abstract_http_error_t rc;
+  const char *content_type = NULL;
+  const char *req_auth = NULL;
+  const char *req_referer = NULL;
+  const char *req_cookie = NULL;
+  char flags_buf[8];
+  struct fetch_env_pair pre_env[7];
+  struct fetch_env_pair post_env[7];
+  int env_dirty = 0;
+  size_t fi = 0;
+  size_t hi = 0;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   if (!ctx || !req || !out_fp || !out_res || !req->url) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
@@ -744,13 +780,14 @@ fetch_open_stream(struct HttpTransportContext *ctx,
 
   if (req->parts.count > 0 && !req->body) {
     LOG_DEBUG("http_fetch_send: Error EINVAL (multipart not flattened)");
-    return C_ABSTRACT_HTTP_ERR_INVAL;
+    rc = C_ABSTRACT_HTTP_ERR_INVAL;
+    goto cleanup;
   }
 
   rc = get_fetch_method_str(req->method, &method_str);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     LOG_DEBUG("http_fetch_send: Error invalid method");
-    return rc;
+    goto cleanup;
   }
 
   if (strncmp(req->url, "https://", 8) == 0) {
@@ -762,7 +799,7 @@ fetch_open_stream(struct HttpTransportContext *ctx,
         (strstr(req->url, "/bad-cn") != NULL) ? "mismatch.invalid" : NULL;
     rc = fetch_extract_url_host(req->url, peer_host, sizeof(peer_host));
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
     if (!presented_cn) {
       presented_cn = peer_host;
@@ -771,14 +808,15 @@ fetch_open_stream(struct HttpTransportContext *ctx,
         &ctx->config, peer_host, presented_cn, k_fetch_mock_spki,
         sizeof(k_fetch_mock_spki));
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
   }
 
   u = fetchParseURL(req->url);
   if (!u) {
     LOG_DEBUG("http_fetch_send: Error fetchParseURL failed");
-    return C_ABSTRACT_HTTP_ERR_INVAL;
+    rc = C_ABSTRACT_HTTP_ERR_INVAL;
+    goto cleanup;
   }
 
   /* Configure BSD libfetch timeout (in seconds, rounded up) */
@@ -860,19 +898,17 @@ fetch_open_stream(struct HttpTransportContext *ctx,
     }
     if (!upload_body) {
       LOG_DEBUG("http_fetch_send: Error ENOMEM (upload_body)");
-      fetchFreeURL(u);
-      return C_ABSTRACT_HTTP_ERR_NOMEM;
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
     }
 
     while (1) {
       char chunk_buf[1024];
-      c_abstract_http_error_t read_rc = req->read_chunk(
-          req->read_chunk_user_data, chunk_buf, sizeof(chunk_buf), &out_read);
-      if (read_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      rc = req->read_chunk(req->read_chunk_user_data, chunk_buf,
+                           sizeof(chunk_buf), &out_read);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
         LOG_DEBUG("http_fetch_send: read_chunk aborted");
-        free(upload_body);
-        fetchFreeURL(u);
-        return read_rc;
+        goto cleanup;
       }
       if (out_read == 0) {
         break;
@@ -891,9 +927,8 @@ fetch_open_stream(struct HttpTransportContext *ctx,
         }
         if (!new_buf) {
           LOG_DEBUG("http_fetch_send: Error ENOMEM reallocating upload_body");
-          free(upload_body);
-          fetchFreeURL(u);
-          return C_ABSTRACT_HTTP_ERR_NOMEM;
+          rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+          goto cleanup;
         }
         upload_body = new_buf;
       }
@@ -906,114 +941,83 @@ fetch_open_stream(struct HttpTransportContext *ctx,
     body_ptr = (const char *)req->body;
   }
 
-  {
-    const char *content_type = NULL;
-    const char *req_auth = NULL;
-    const char *req_referer = NULL;
-    const char *req_cookie = NULL;
-    char *jar_cookie = NULL;
-    char flags_buf[8];
-    struct fetch_env_pair pre_env[7];
-    struct fetch_env_pair post_env[7];
-    c_abstract_http_error_t clr_rc;
-    size_t fi = 0;
-    size_t hi;
+  if (!ctx->config.proxy_url) {
+    flags_buf[fi++] = 'd';
+  }
+  if (!ctx->config.verify_peer) {
+    flags_buf[fi++] = 'i';
+  }
+  if (!ctx->config.follow_redirects) {
+    flags_buf[fi++] = 'A';
+  }
+  flags_buf[fi] = '\0';
 
-    if (!ctx->config.proxy_url) {
-      flags_buf[fi++] = 'd';
+  for (hi = 0; hi < req->headers.count; ++hi) {
+    const char *hk = req->headers.headers[hi].key;
+    const char *hv = req->headers.headers[hi].value;
+    if (!hk) {
+      continue;
     }
-    if (!ctx->config.verify_peer) {
-      flags_buf[fi++] = 'i';
+    if (math_fetch_strcasecmp(hk, "Content-Type") == 0) {
+      content_type = hv;
+    } else if (math_fetch_strcasecmp(hk, "Authorization") == 0) {
+      req_auth = hv;
+    } else if (math_fetch_strcasecmp(hk, "Referer") == 0) {
+      req_referer = hv;
+    } else if (math_fetch_strcasecmp(hk, "Cookie") == 0) {
+      req_cookie = hv;
     }
-    if (!ctx->config.follow_redirects) {
-      flags_buf[fi++] = 'A';
-    }
-    flags_buf[fi] = '\0';
-
-    for (hi = 0; hi < req->headers.count; ++hi) {
-      const char *hk = req->headers.headers[hi].key;
-      const char *hv = req->headers.headers[hi].value;
-      if (!hk) {
-        continue;
-      }
-      if (math_fetch_strcasecmp(hk, "Content-Type") == 0) {
-        content_type = hv;
-      } else if (math_fetch_strcasecmp(hk, "Authorization") == 0) {
-        req_auth = hv;
-      } else if (math_fetch_strcasecmp(hk, "Referer") == 0) {
-        req_referer = hv;
-      } else if (math_fetch_strcasecmp(hk, "Cookie") == 0) {
-        req_cookie = hv;
-      }
-    }
-    if (!req_cookie && ctx->config.cookie_jar) {
-      rc = http_cookie_jar_build_header(ctx->config.cookie_jar, req->url,
-                                        &jar_cookie);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(upload_body);
-        fetchFreeURL(u);
-        return rc;
-      }
-      req_cookie = jar_cookie;
-    }
-
-    pre_env[0].name = "SSL_NO_VERIFY_HOSTNAME";
-    pre_env[0].val = ctx->config.verify_host ? NULL : "1";
-    pre_env[1].name = "SSL_CA_CERT_FILE";
-    pre_env[1].val = ctx->config.ca_path;
-    pre_env[2].name = "SSL_CLIENT_CERT_FILE";
-    pre_env[2].val = ctx->config.client_cert_path;
-    pre_env[3].name = "SSL_CLIENT_KEY_FILE";
-    pre_env[3].val = ctx->config.client_key_path;
-    pre_env[4].name = "HTTP_AUTH";
-    pre_env[4].val = req_auth;
-    pre_env[5].name = "HTTP_REFERER";
-    pre_env[5].val = req_referer;
-    pre_env[6].name = "HTTP_COOKIE";
-    pre_env[6].val = req_cookie;
-
-    post_env[0].name = "HTTP_AUTH";
-    post_env[0].val = NULL;
-    post_env[1].name = "HTTP_REFERER";
-    post_env[1].val = NULL;
-    post_env[2].name = "HTTP_COOKIE";
-    post_env[2].val = NULL;
-    post_env[3].name = "SSL_NO_VERIFY_HOSTNAME";
-    post_env[3].val = NULL;
-    post_env[4].name = "SSL_CA_CERT_FILE";
-    post_env[4].val = NULL;
-    post_env[5].name = "SSL_CLIENT_CERT_FILE";
-    post_env[5].val = NULL;
-    post_env[6].name = "SSL_CLIENT_KEY_FILE";
-    post_env[6].val = NULL;
-
-    rc = fetch_apply_env_batch(pre_env, 7);
+  }
+  if (!req_cookie && ctx->config.cookie_jar) {
+    rc = http_cookie_jar_build_header(ctx->config.cookie_jar, req->url,
+                                      &jar_cookie);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(jar_cookie);
-      free(upload_body);
-      fetchFreeURL(u);
-      return rc;
+      goto cleanup;
     }
-
-    f = fetchReqHTTP(u, method_str, flags_buf, content_type, body_ptr);
-    clr_rc = fetch_apply_env_batch(post_env, 7);
-    if (clr_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(jar_cookie);
-      free(upload_body);
-      fetchFreeURL(u);
-      if (f) {
-        fclose(f);
-      }
-      return clr_rc;
-    }
-    free(jar_cookie);
-    free(upload_body);
-    upload_body = NULL;
-    fetchFreeURL(u);
+    req_cookie = jar_cookie;
   }
 
+  pre_env[0].name = "SSL_NO_VERIFY_HOSTNAME";
+  pre_env[0].val = ctx->config.verify_host ? NULL : "1";
+  pre_env[1].name = "SSL_CA_CERT_FILE";
+  pre_env[1].val = ctx->config.ca_path;
+  pre_env[2].name = "SSL_CLIENT_CERT_FILE";
+  pre_env[2].val = ctx->config.client_cert_path;
+  pre_env[3].name = "SSL_CLIENT_KEY_FILE";
+  pre_env[3].val = ctx->config.client_key_path;
+  pre_env[4].name = "HTTP_AUTH";
+  pre_env[4].val = req_auth;
+  pre_env[5].name = "HTTP_REFERER";
+  pre_env[5].val = req_referer;
+  pre_env[6].name = "HTTP_COOKIE";
+  pre_env[6].val = req_cookie;
+
+  post_env[0].name = "HTTP_AUTH";
+  post_env[0].val = NULL;
+  post_env[1].name = "HTTP_REFERER";
+  post_env[1].val = NULL;
+  post_env[2].name = "HTTP_COOKIE";
+  post_env[2].val = NULL;
+  post_env[3].name = "SSL_NO_VERIFY_HOSTNAME";
+  post_env[3].val = NULL;
+  post_env[4].name = "SSL_CA_CERT_FILE";
+  post_env[4].val = NULL;
+  post_env[5].name = "SSL_CLIENT_CERT_FILE";
+  post_env[5].val = NULL;
+  post_env[6].name = "SSL_CLIENT_KEY_FILE";
+  post_env[6].val = NULL;
+
+  env_dirty = 1;
+  rc = fetch_apply_env_batch(pre_env, 7);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    goto cleanup;
+  }
+
+  f = fetchReqHTTP(u, method_str, flags_buf, content_type, body_ptr);
   if (!f) {
-    return fetch_map_err_code(fetchLastErrCode);
+    int mapped_err = math_fetch_map_err_code(fetchLastErrCode);
+    rc = (c_abstract_http_error_t)mapped_err;
+    goto cleanup;
   }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
@@ -1026,30 +1030,55 @@ fetch_open_stream(struct HttpTransportContext *ctx,
   }
   if (!new_res) {
     LOG_DEBUG("http_fetch_send: Error ENOMEM allocating new_res");
-    fclose(f);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   if (g_mock_fetch_response_init_fail) {
-    free(new_res);
-    fclose(f);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 #endif
   rc = http_response_init(new_res);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     LOG_DEBUG("http_fetch_send: Error http_response_init failed with %d",
               (int)rc);
-    free(new_res);
-    fclose(f);
-    return rc;
+    goto cleanup;
   }
 
   new_res->status_code = 200;
   *out_fp = f;
   *out_res = new_res;
-  return C_ABSTRACT_HTTP_SUCCESS;
+  rc = C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:;
+  if (env_dirty) {
+    c_abstract_http_error_t saved_rc = rc;
+    rc = fetch_clear_env_batch(post_env, 7);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      if (saved_rc == C_ABSTRACT_HTTP_SUCCESS) {
+        saved_rc = rc;
+      }
+      goto after_fetch_clear_env;
+    }
+  after_fetch_clear_env:;
+    rc = saved_rc;
+  }
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    free(new_res);
+    if (f) {
+      fclose(f);
+    }
+    *out_fp = NULL;
+    *out_res = NULL;
+  }
+  free(jar_cookie);
+  free(upload_body);
+  if (u) {
+    fetchFreeURL(u);
+  }
+  return rc;
 }
 
 /**
@@ -1062,10 +1091,11 @@ NO_DISCARD static c_abstract_http_error_t
 fetch_free_failed_res(struct HttpResponse *res,
                       c_abstract_http_error_t orig_rc) {
   c_abstract_http_error_t free_rc = http_response_free(res);
-  free(res);
   if (free_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    free(res);
     return free_rc;
   }
+  free(res);
   return orig_rc;
 }
 
@@ -1187,6 +1217,8 @@ struct fetch_multi_task {
   size_t pending_nb;
   /** @brief Non-zero when caller supplied an external loop */
   int caller_loop;
+  /** @brief Non-zero once fetch_multi_loop_cb has fired */
+  int timer_fired;
   /** @brief First error observed */
   c_abstract_http_error_t first_err;
 };
@@ -1204,10 +1236,21 @@ fetch_multi_abort_slots(struct ModalityEventLoop *loop,
                         c_abstract_http_error_t primary_rc) {
   size_t i;
   c_abstract_http_error_t out_rc = primary_rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   if (task->slots) {
     for (i = 0; i < task->multi->count; ++i) {
       struct fetch_multi_slot *s = &task->slots[i];
+      if (s->loop_fd >= 0) {
+        int fd_to_rm = s->loop_fd;
+        s->loop_fd = -1;
+        rc = http_loop_remove_fd(loop, fd_to_rm);
+        if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+          out_rc = rc;
+          goto abort_close_fp;
+        }
+      }
+    abort_close_fp:;
       if (s->fp) {
         fclose(s->fp);
         s->fp = NULL;
@@ -1215,33 +1258,25 @@ fetch_multi_abort_slots(struct ModalityEventLoop *loop,
       free(s->raw_buf);
       s->raw_buf = NULL;
       if (s->res) {
-        c_abstract_http_error_t frc = http_response_free(s->res);
+        rc = http_response_free(s->res);
+        if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+          out_rc = rc;
+          goto abort_free_slot_res;
+        }
+      abort_free_slot_res:;
         free(s->res);
         s->res = NULL;
-        if (frc != C_ABSTRACT_HTTP_SUCCESS) {
-          out_rc = frc;
-        }
-      }
-      if (s->loop_fd >= 0) {
-        int fd_to_rm = s->loop_fd;
-        c_abstract_http_error_t rrc;
-        s->loop_fd = -1;
-        rrc = http_loop_remove_fd(loop, fd_to_rm);
-        if (rrc != C_ABSTRACT_HTTP_SUCCESS) {
-          task->pending_nb = 0;
-          return rrc;
-        }
       }
     }
   }
   task->pending_nb = 0;
   if (task->caller_loop) {
-    c_abstract_http_error_t src = http_loop_stop(loop);
-    if (src != C_ABSTRACT_HTTP_SUCCESS) {
-      return src;
+    rc = http_loop_stop(loop);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      return rc;
     }
   }
-  return out_rc;
+  return (out_rc != C_ABSTRACT_HTTP_SUCCESS) ? out_rc : rc;
 }
 
 #if defined(CAH_FETCH_HAVE_NB_FD)
@@ -1297,18 +1332,20 @@ fetch_multi_complete_nb_slot(struct ModalityEventLoop *loop,
   c_abstract_http_error_t cons_rc;
 
   slot->loop_fd = -1;
-  fclose(slot->fp);
-  slot->fp = NULL;
   if (task->pending_nb > 0) {
     task->pending_nb--;
   }
 
   rm_rc = http_loop_remove_fd(loop, fd_to_rm);
   if (rm_rc != C_ABSTRACT_HTTP_SUCCESS) {
+    fclose(slot->fp);
+    slot->fp = NULL;
     free(slot->raw_buf);
     slot->raw_buf = NULL;
     return fetch_multi_fail_nb_slot(loop, slot, rm_rc);
   }
+  fclose(slot->fp);
+  slot->fp = NULL;
   if (io_rc != C_ABSTRACT_HTTP_SUCCESS) {
     free(slot->raw_buf);
     slot->raw_buf = NULL;
@@ -1410,6 +1447,8 @@ fetch_multi_loop_cb(struct ModalityEventLoop *loop, int timer_id,
   size_t i;
   (void)timer_id;
 
+  task->timer_fired = 1;
+
   for (i = 0; i < task->multi->count; i++) {
     struct fetch_multi_slot *slot = &task->slots[i];
     c_abstract_http_error_t rc;
@@ -1487,20 +1526,42 @@ fetch_multi_loop_cb(struct ModalityEventLoop *loop, int timer_id,
 NO_DISCARD static c_abstract_http_error_t fetch_multi_finish_loop(
     struct ModalityEventLoop *owned_loop, struct ModalityEventLoop *caller_loop,
     struct fetch_multi_slot *slots, c_abstract_http_error_t primary_rc) {
+  c_abstract_http_error_t cleanup_err = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   free(slots);
   if (owned_loop) {
-    c_abstract_http_error_t frc = http_loop_free(owned_loop);
-    if (frc != C_ABSTRACT_HTTP_SUCCESS) {
-      return frc;
+    rc = http_loop_free(owned_loop);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      cleanup_err = rc;
+      goto fetch_finish_done;
     }
   } else if (caller_loop) {
-    c_abstract_http_error_t urc =
-        abstract_http_event_loop_test_unstop(caller_loop);
-    if (urc != C_ABSTRACT_HTTP_SUCCESS) {
-      return urc;
+    rc = abstract_http_event_loop_test_unstop(caller_loop);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      cleanup_err = rc;
+      goto fetch_finish_wakeup;
     }
+  fetch_finish_wakeup:;
+    rc = http_loop_wakeup(caller_loop);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      if (cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
+        cleanup_err = rc;
+      }
+      goto fetch_finish_done;
+    }
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+    if (g_mock_fetch_loop_wakeup_fail) {
+      if (cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
+        cleanup_err = C_ABSTRACT_HTTP_ERR_IO;
+      }
+      goto fetch_finish_done;
+    }
+#endif
   }
-  return primary_rc;
+fetch_finish_done:;
+  return (cleanup_err != C_ABSTRACT_HTTP_SUCCESS)
+             ? cleanup_err
+             : ((primary_rc != C_ABSTRACT_HTTP_SUCCESS) ? primary_rc : rc);
 }
 
 /* Dispatch multiple HTTP requests using libfetch integrated with
@@ -1509,19 +1570,25 @@ NO_DISCARD c_abstract_http_error_t http_fetch_send_multi(
     struct HttpTransportContext *ctx, struct ModalityEventLoop *loop,
     const struct HttpMultiRequest *multi, struct HttpFuture **futures) {
   struct ModalityEventLoop *owned_loop = NULL;
-  struct ModalityEventLoop *active_loop;
+  struct ModalityEventLoop *active_loop = NULL;
   struct fetch_multi_slot *slots = NULL;
   struct fetch_multi_task task;
   int timer_id = 0;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
-  if (!ctx || !multi || !futures) {
+  memset(&task, 0, sizeof(task));
+  if (!ctx || !multi || !futures || (multi->count > 0 && !multi->requests)) {
     LOG_DEBUG("http_fetch_send_multi: Error EINVAL");
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
 
   if (multi->count > 0) {
     size_t si;
+    for (si = 0; si < multi->count; ++si) {
+      if (!multi->requests[si] || !futures[si]) {
+        return C_ABSTRACT_HTTP_ERR_INVAL;
+      }
+    }
     slots = (struct fetch_multi_slot *)calloc(multi->count, sizeof(*slots));
     if (!slots) {
       return C_ABSTRACT_HTTP_ERR_NOMEM;
@@ -1542,7 +1609,6 @@ NO_DISCARD c_abstract_http_error_t http_fetch_send_multi(
     active_loop = owned_loop;
   }
 
-  memset(&task, 0, sizeof(task));
   task.ctx = ctx;
   task.multi = multi;
   task.futures = futures;
@@ -1553,31 +1619,39 @@ NO_DISCARD c_abstract_http_error_t http_fetch_send_multi(
   rc = http_loop_add_timer(active_loop, 0, fetch_multi_loop_cb, &task,
                            &timer_id);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return fetch_multi_finish_loop(owned_loop, loop, slots, rc);
+    goto cleanup;
   }
   rc = http_loop_run(active_loop);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return fetch_multi_finish_loop(owned_loop, loop, slots, rc);
+    goto cleanup;
   }
+  rc = task.first_err;
 
-  rc = fetch_multi_finish_loop(owned_loop, loop, slots, task.first_err);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
-  }
-
-  if (loop) {
-#if defined(C_ABSTRACT_HTTP_TEST_OOM)
-    if (g_mock_fetch_loop_wakeup_fail) {
-      return C_ABSTRACT_HTTP_ERR_IO;
+cleanup:;
+  {
+    c_abstract_http_error_t saved_rc = rc;
+    if (timer_id > 0 && !task.timer_fired) {
+      rc = http_loop_cancel_timer(active_loop, timer_id);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        saved_rc = rc;
+        goto fetch_multi_check_abort;
+      }
     }
-#endif
-    rc = http_loop_wakeup(loop);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+  fetch_multi_check_abort:;
+    if (task.pending_nb > 0) {
+      c_abstract_http_error_t base_err = (saved_rc != C_ABSTRACT_HTTP_SUCCESS)
+                                             ? saved_rc
+                                             : C_ABSTRACT_HTTP_ERR_CANCELED;
+      rc = fetch_multi_abort_slots(active_loop, &task, base_err);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        saved_rc = rc;
+        goto fetch_multi_finish_ret;
+      }
+    fetch_multi_finish_ret:;
     }
+    rc = saved_rc;
   }
-
-  return C_ABSTRACT_HTTP_SUCCESS;
+  return fetch_multi_finish_loop(owned_loop, loop, slots, rc);
 }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM) && defined(CAH_FETCH_HAVE_NB_FD)
@@ -1602,5 +1676,28 @@ c_abstract_http_test_fetch_flush_pipes(void) {
     }
   }
   return rc;
+}
+
+/**
+ * @brief Test helper closing open write-ends of aborted mock libfetch pipes.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
+NO_DISCARD c_abstract_http_error_t c_abstract_http_test_fetch_close_pipes(void);
+
+/**
+ * @brief Test helper closing open write-ends of aborted mock libfetch pipes.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
+NO_DISCARD c_abstract_http_error_t
+c_abstract_http_test_fetch_close_pipes(void) {
+  size_t pi;
+  for (pi = 0; pi < 8; ++pi) {
+    int wfd = g_mock_fetch_open_pipe_w[pi];
+    if (wfd >= 0) {
+      close(wfd);
+      g_mock_fetch_open_pipe_w[pi] = -1;
+    }
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
 }
 #endif

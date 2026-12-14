@@ -901,15 +901,53 @@ TEST test_apple_send_multi_branches(void) {
   while (!future1->is_ready) {
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_tick(loop));
   }
-  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
-            future1->response->status_code ? 0 : C_ABSTRACT_HTTP_ERR_INVAL);
-  if (future1->response) {
-    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(future1->response));
-    free(future1->response);
-  }
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, future1->error_code);
+  ASSERT(future1->response == NULL);
   free(future1);
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&multi));
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req1));
+
+  /* Test NULL req, NULL url, and invalid UTF-8 url in CFStream multi */
+  {
+    struct HttpRequest req_null_url;
+    struct HttpRequest req_bad_utf8;
+    struct HttpFuture f_a;
+    struct HttpFuture f_b;
+    struct HttpFuture f_c;
+    struct HttpFuture *f_arr[3];
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req_null_url));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req_bad_utf8));
+    req_bad_utf8.url = (char *)"http://\xff\xfe";
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_init(&multi));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_multi_request_add(&multi, &req_null_url));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_multi_request_add(&multi, &req_null_url));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_multi_request_add(&multi, &req_bad_utf8));
+    multi.requests[0] = NULL;
+    memset(&f_a, 0, sizeof(f_a));
+    memset(&f_b, 0, sizeof(f_b));
+    memset(&f_c, 0, sizeof(f_c));
+    f_arr[0] = &f_a;
+    f_arr[1] = &f_b;
+    f_arr[2] = &f_c;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_apple_send_multi(ctx, loop, &multi, f_arr));
+    while (!f_a.is_ready || !f_b.is_ready || !f_c.is_ready) {
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_tick(loop));
+    }
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, f_a.error_code);
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, f_b.error_code);
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, f_c.error_code);
+    ASSERT(f_a.response == NULL);
+    ASSERT(f_b.response == NULL);
+    ASSERT(f_c.response == NULL);
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&multi));
+    req_bad_utf8.url = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req_bad_utf8));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req_null_url));
+  }
 
   /* Test fail_multi_url */
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req1));
@@ -1352,6 +1390,26 @@ TEST test_apple_nsurlsession_bridge(void) {
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_apple_send(ctx, &req, &res));
   req.url = (char *)"ht tp:// bad";
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_apple_send(ctx, &req, &res));
+  req.url = (char *)"http://\xff\xfe";
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_apple_send(ctx, &req, &res));
+
+  /* Invalid UTF-8 in request header key and value (with upload body) */
+  req.url = url_ok;
+  req.method = HTTP_POST;
+  req.body = "payload";
+  req.body_len = 7;
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            http_headers_add(&req.headers, "\xff\xfe", "ok"));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_apple_send(ctx, &req, &res));
+  ASSERT(res == NULL);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_headers_free(&req.headers));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_headers_init(&req.headers));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            http_headers_add(&req.headers, "X-Bad-Val", "\xff\xfe"));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_apple_send(ctx, &req, &res));
+  ASSERT(res == NULL);
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_headers_free(&req.headers));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_headers_init(&req.headers));
 
   /* 2. POST with headers + body -> 200 OK with headers & body */
   req.url = url_ok;
@@ -1490,7 +1548,7 @@ TEST test_apple_nsurlsession_bridge(void) {
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
                 http_loop_init_external(&fail_loop, &hooks));
       memset(&f1, 0, sizeof(f1));
-      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
                 http_apple_send_multi(ctx, fail_loop, &multi, futs));
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(f1.response));
       free(f1.response);
@@ -1795,6 +1853,43 @@ TEST test_apple_nsurlsession_bridge(void) {
                 http_apple_send_multi(ctx, mloop, &multi2, mfuts));
       req.url = url_ok;
       g_mock_headers_free_fail = 0;
+
+      /* Partial 2-request batch abort where slot 0 creates task & slot 1 fails
+       */
+      {
+        struct HttpRequest bad_mp_req;
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&bad_mp_req));
+        bad_mp_req.url = (char *)"ht tp:// bad";
+        bad_mp_req.method = HTTP_POST;
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  http_request_add_part(&bad_mp_req, "p", NULL, NULL, "v", 1));
+        multi2.count = 0;
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  http_multi_request_add(&multi2, &req));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  http_multi_request_add(&multi2, &bad_mp_req));
+
+        memset(&mf1, 0, sizeof(mf1));
+        memset(&mf2, 0, sizeof(mf2));
+        g_mock_headers_free_fail = -1;
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+                  http_apple_send_multi(ctx, mloop, &multi2, mfuts));
+        g_mock_headers_free_fail = 0;
+        ASSERT(mf1.response == NULL);
+        ASSERT(mf2.response == NULL);
+
+        memset(&mf1, 0, sizeof(mf1));
+        memset(&mf2, 0, sizeof(mf2));
+        g_mock_headers_free_fail = 1;
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+                  http_apple_send_multi(ctx, mloop, &multi2, mfuts));
+        g_mock_headers_free_fail = 0;
+        ASSERT(mf1.response == NULL);
+        ASSERT(mf2.response == NULL);
+
+        bad_mp_req.url = NULL;
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&bad_mp_req));
+      }
 
       /* 1-item failing batch + 2-item succeeding batch + NULL-loop async */
       {
@@ -2151,64 +2246,72 @@ TEST test_apple_tls_ca_mtls_and_spki_pinning(void) {
   int has_cred = 0;
   FILE *fp = NULL;
 
-  fp = fopen(ca_file, "wb");
+#if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
+#define CAH_APPLE_TEST_FOPEN_WB(out_fp, path) fopen_s(&(out_fp), (path), "wb")
+#else
+#define CAH_APPLE_TEST_FOPEN_WB(out_fp, path) ((out_fp) = fopen((path), "wb"))
+#endif
+
+  CAH_APPLE_TEST_FOPEN_WB(fp, ca_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_apple_ec_cert2_der),
             fwrite(k_apple_ec_cert2_der, 1, sizeof(k_apple_ec_cert2_der), fp));
   fclose(fp);
 
-  fp = fopen(cert1_file, "wb");
+  CAH_APPLE_TEST_FOPEN_WB(fp, cert1_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_apple_ec_cert1_der),
             fwrite(k_apple_ec_cert1_der, 1, sizeof(k_apple_ec_cert1_der), fp));
   fclose(fp);
 
-  fp = fopen(key1_file, "wb");
+  CAH_APPLE_TEST_FOPEN_WB(fp, key1_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_apple_ec_key1_der),
             fwrite(k_apple_ec_key1_der, 1, sizeof(k_apple_ec_key1_der), fp));
   fclose(fp);
 
-  fp = fopen(key2_file, "wb");
+  CAH_APPLE_TEST_FOPEN_WB(fp, key2_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_apple_ec_key2_der),
             fwrite(k_apple_ec_key2_der, 1, sizeof(k_apple_ec_key2_der), fp));
   fclose(fp);
 
-  fp = fopen(p12_file, "wb");
+  CAH_APPLE_TEST_FOPEN_WB(fp, p12_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_apple_ec_id1_p12),
             fwrite(k_apple_ec_id1_p12, 1, sizeof(k_apple_ec_id1_p12), fp));
   fclose(fp);
 
-  fp = fopen(pw_file, "wb");
+  CAH_APPLE_TEST_FOPEN_WB(fp, pw_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(5U, fwrite("cah\r\n", 1, 5, fp));
   fclose(fp);
 
-  fp = fopen(bad_utf8_file, "wb");
+  CAH_APPLE_TEST_FOPEN_WB(fp, bad_utf8_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_bad_utf8_pw),
             fwrite(k_bad_utf8_pw, 1, sizeof(k_bad_utf8_pw), fp));
   fclose(fp);
 
-  fp = fopen(bad_file, "wb");
+  CAH_APPLE_TEST_FOPEN_WB(fp, bad_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_bad_bytes),
             fwrite(k_bad_bytes, 1, sizeof(k_bad_bytes), fp));
   fclose(fp);
 
-  fp = fopen(seq_file, "wb");
+  CAH_APPLE_TEST_FOPEN_WB(fp, seq_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_seq_not_cert),
             fwrite(k_seq_not_cert, 1, sizeof(k_seq_not_cert), fp));
   fclose(fp);
 
-  fp = fopen(trunc_file, "wb");
+  CAH_APPLE_TEST_FOPEN_WB(fp, trunc_file);
   ASSERT(fp != NULL);
   ASSERT_EQ(sizeof(k_trunc_seq),
             fwrite(k_trunc_seq, 1, sizeof(k_trunc_seq), fp));
   fclose(fp);
+
+#undef CAH_APPLE_TEST_FOPEN_WB
 
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_apple_context_init(&ctx));
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_init(&cfg));
@@ -2264,6 +2367,18 @@ TEST test_apple_tls_ca_mtls_and_spki_pinning(void) {
   cfg.client_cert_path = (char *)p12_file;
   cfg.client_key_path = (char *)bad_file; /* wrong passphrase -> fallback "" */
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_ACCES, http_apple_config_apply(ctx, &cfg));
+
+  /* Valid CA + failing mTLS rolls back uncommitted CA anchors cleanly */
+  cfg.ca_path = (char *)ca_file;
+  cfg.client_cert_path = (char *)cert1_file;
+  cfg.client_key_path = (char *)key2_file;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_ACCES, http_apple_config_apply(ctx, &cfg));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_apple_tls_challenge(
+                ctx, 10, k_apple_ec_cert2_der, sizeof(k_apple_ec_cert2_der),
+                &disp, &has_cred));
+  ASSERT_EQ(2L, disp);
+  cfg.ca_path = NULL;
 
   /* 2. Challenge handling BEFORE identity / CA configured */
   cfg.client_cert_path = NULL;
@@ -2401,6 +2516,17 @@ TEST test_apple_tls_ca_mtls_and_spki_pinning(void) {
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_apple_context_free(ctx));
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_test_apple_tls_challenge(
                                          NULL, 4, NULL, 0, NULL, NULL));
+  /* Verify http_apple_context_free releases TLS handles even if config_free
+   * fails */
+  {
+    struct HttpTransportContext *ctx_cf_fail = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_apple_context_init(&ctx_cf_fail));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_apple_config_apply(ctx_cf_fail, &cfg));
+    g_mock_config_free_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_apple_context_free(ctx_cf_fail));
+    g_mock_config_free_fail = 0;
+  }
   {
     static const unsigned char bad_der[2] = {0x30, 0x00};
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_test_apple_tls_challenge(

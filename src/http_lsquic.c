@@ -506,48 +506,46 @@ lsq_serialize_request(const struct HttpTransportContext *ctx,
                       const char *host, const char *path,
                       struct lsq_h3_buf *out_stream) {
   struct lsq_h3_buf hdr_payload;
-  struct lsq_h3_buf body_payload;
+  struct lsq_h3_buf cbuf;
+  char *auth_hdr = NULL;
+  char clen_buf[32];
+  char nul = '\0';
   const char *method_s = NULL;
   uint8_t prefix[2];
   size_t i;
   int has_ua = 0;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   memset(&hdr_payload, 0, sizeof(hdr_payload));
-  memset(&body_payload, 0, sizeof(body_payload));
+  memset(&cbuf, 0, sizeof(cbuf));
 
   rc = lsq_method_str(req->method, &method_s);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
 
   prefix[0] = 0x00;
   prefix[1] = 0x00;
   rc = lsq_buf_append(&hdr_payload, prefix, 2);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
 
   rc = lsq_write_qpack_field(&hdr_payload, ":method", method_s);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = lsq_write_qpack_field(&hdr_payload, ":scheme", scheme);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = lsq_write_qpack_field(&hdr_payload, ":authority", host);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = lsq_write_qpack_field(&hdr_payload, ":path", path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
 
   for (i = 0; i < req->headers.count; ++i) {
@@ -557,8 +555,7 @@ lsq_serialize_request(const struct HttpTransportContext *ctx,
     rc = lsq_write_qpack_field(&hdr_payload, req->headers.headers[i].key,
                                req->headers.headers[i].value);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -566,127 +563,101 @@ lsq_serialize_request(const struct HttpTransportContext *ctx,
     rc = lsq_write_qpack_field(&hdr_payload, "user-agent",
                                ctx->config.user_agent);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
   }
-  {
-    char clen_buf[32];
-    if (math_c_abstract_http_format_clen(req, clen_buf)) {
-      rc = lsq_write_qpack_field(&hdr_payload, "content-length", clen_buf);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(hdr_payload.data);
-        return rc;
-      }
+  if (math_c_abstract_http_format_clen(req, clen_buf)) {
+    rc = lsq_write_qpack_field(&hdr_payload, "content-length", clen_buf);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup;
     }
   }
 
   if (ctx->proxy_host) {
     rc = lsq_write_qpack_field(&hdr_payload, "x-masque-target", host);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
     if (ctx->config.proxy_username) {
-      char *auth_hdr = NULL;
       rc = lsq_build_proxy_auth(ctx->config.proxy_username,
                                 ctx->config.proxy_password, &auth_hdr);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
       rc = lsq_write_qpack_field(&hdr_payload, "proxy-authorization", auth_hdr);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(auth_hdr);
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
-      free(auth_hdr);
     }
   }
 
   if (ctx->config.cookie_jar && ctx->config.cookie_jar->count > 0) {
-    struct lsq_h3_buf cbuf;
-    char nul = '\0';
-    memset(&cbuf, 0, sizeof(cbuf));
     for (i = 0; i < ctx->config.cookie_jar->count; ++i) {
       if (i > 0) {
         rc = lsq_buf_append(&cbuf, "; ", 2);
         if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-          free(cbuf.data);
-          free(hdr_payload.data);
-          return rc;
+          goto cleanup;
         }
       }
       rc = lsq_buf_append(&cbuf, ctx->config.cookie_jar->cookies[i].name,
                           strlen(ctx->config.cookie_jar->cookies[i].name));
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(cbuf.data);
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
       rc = lsq_buf_append(&cbuf, "=", 1);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(cbuf.data);
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
       rc = lsq_buf_append(&cbuf, ctx->config.cookie_jar->cookies[i].value,
                           strlen(ctx->config.cookie_jar->cookies[i].value));
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(cbuf.data);
-        free(hdr_payload.data);
-        return rc;
+        goto cleanup;
       }
     }
     rc = lsq_buf_append(&cbuf, &nul, 1);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(cbuf.data);
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
     rc = lsq_write_qpack_field(&hdr_payload, "cookie", (const char *)cbuf.data);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(cbuf.data);
-      free(hdr_payload.data);
-      return rc;
+      goto cleanup;
     }
-    free(cbuf.data);
   }
 
   rc = lsq_write_varint(out_stream, 0x01U);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = lsq_write_varint(out_stream, hdr_payload.len);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
   rc = lsq_buf_append(out_stream, hdr_payload.data, hdr_payload.len);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(hdr_payload.data);
-    return rc;
+    goto cleanup;
   }
-  free(hdr_payload.data);
 
   if (!req->read_chunk && req->body && req->body_len > 0) {
     rc = lsq_write_varint(out_stream, 0x00U);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
     rc = lsq_write_varint(out_stream, req->body_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
     rc = lsq_buf_append(out_stream, req->body, req->body_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
+      goto cleanup;
     }
   }
-  (void)body_payload;
-  return C_ABSTRACT_HTTP_SUCCESS;
+  rc = C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  free(auth_hdr);
+  free(cbuf.data);
+  free(hdr_payload.data);
+  return rc;
 }
 
 /**
@@ -914,10 +885,11 @@ lsq_on_write_impl(lsquic_stream_t *s, lsquic_stream_ctx_t *st) {
       st->tx_off += (size_t)nw;
     }
     if (st->req && st->req->read_chunk && !st->chunk_eof) {
-      uint8_t chunk[192];
+      uint8_t frame[3 + 4096];
+      size_t hdr_len;
       size_t nread = 0;
       c_abstract_http_error_t rc = st->req->read_chunk(
-          st->req->read_chunk_user_data, chunk, sizeof(chunk), &nread);
+          st->req->read_chunk_user_data, frame + 3, 4096U, &nread);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
         st->err = rc;
         st->done = 1;
@@ -930,18 +902,27 @@ lsq_on_write_impl(lsquic_stream_t *s, lsquic_stream_ctx_t *st) {
         st->chunk_eof = 1;
         break;
       }
-      st->tx.data[0] = 0x00U;
-      if (nread < 64) {
-        st->tx.data[1] = (uint8_t)nread;
-        st->tx.len = 2;
+      if (nread < 64U) {
+        frame[1] = 0x00U;
+        frame[2] = (uint8_t)nread;
+        hdr_len = 2U;
       } else {
-        st->tx.data[1] = (uint8_t)(0x40U | ((nread >> 8) & 0x3FU));
-        st->tx.data[2] = (uint8_t)(nread & 0xFFU);
-        st->tx.len = 3;
+        frame[0] = 0x00U;
+        frame[1] = (uint8_t)(0x40U | ((nread >> 8) & 0x3FU));
+        frame[2] = (uint8_t)(nread & 0xFFU);
+        hdr_len = 3U;
       }
-      memcpy(st->tx.data + st->tx.len, chunk, nread);
-      st->tx.len += nread;
+      st->tx.len = 0;
       st->tx_off = 0;
+      rc = lsq_buf_append(&st->tx, frame + (3U - hdr_len), hdr_len + nread);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        st->err = rc;
+        st->done = 1;
+        if (lsquic_stream_close(s) != 0) {
+          LOG_DEBUG("lsq_on_write_impl: lsquic_stream_close failed");
+        }
+        return rc;
+      }
       continue;
     }
     break;
@@ -1233,10 +1214,11 @@ http_lsquic_context_free(struct HttpTransportContext *ctx) {
   free(ctx->proxy_host);
   ctx->proxy_host = NULL;
   rch = http_config_free(&ctx->config);
-  free(ctx);
   if (rch != C_ABSTRACT_HTTP_SUCCESS) {
+    free(ctx);
     return rch;
   }
+  free(ctx);
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -1479,6 +1461,8 @@ lsq_fallback_tcp(const struct HttpConfig *cfg,
   return lsq_raw_ctx_cleanup(raw_ctx, res, C_ABSTRACT_HTTP_SUCCESS);
 }
 
+#if defined(C_ABSTRACT_HTTP_TEST_OOM) &&                                       \
+    !defined(C_ABSTRACT_HTTP_HAVE_REAL_LSQUIC)
 /**
  * @brief Convert a 16-bit port from host byte order to network byte order.
  * @param hostshort Port in host byte order.
@@ -1491,6 +1475,7 @@ static unsigned short math_lsq_htons(unsigned short hostshort) {
   p[1] = (unsigned char)(hostshort & 0xFFU);
   return out;
 }
+#endif
 
 /**
  * @brief Execute a single HTTP/3 transaction over lsquic UDP QUIC.
@@ -1509,65 +1494,64 @@ lsq_send_quic_once(struct HttpTransportContext *ctx,
   unsigned short conn_port;
   const char *conn_host;
   struct lsquic_stream_ctx st;
+#if defined(C_ABSTRACT_HTTP_TEST_OOM) &&                                       \
+    !defined(C_ABSTRACT_HTTP_HAVE_REAL_LSQUIC)
   struct sockaddr_in peer_sa;
+#else
+  struct addrinfo hints;
+  struct addrinfo *ai = NULL;
+  struct sockaddr_storage local_ss;
+  socklen_t local_len = (socklen_t)sizeof(local_ss);
+  char port_str[16];
+  int sfd = -1;
+  unsigned int elapsed = 0;
+  unsigned int budget;
+#endif
   lsquic_conn_t *conn = NULL;
-  c_abstract_http_error_t rc;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+
+  memset(&st, 0, sizeof(st));
 
   rc = lsq_parse_url(req->url, &scheme, &host, &port, &path);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
   rc = c_abstract_http_h3_verify_peer_tls(&ctx->config, scheme, host);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(scheme);
-    free(host);
-    free(path);
-    return rc;
+    goto cleanup;
   }
 
-  memset(&st, 0, sizeof(st));
   st.req = req;
   rc = lsq_serialize_request(ctx, req, scheme, host, path, &st.tx);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(scheme);
-    free(path);
-    free(host);
-    free(st.tx.data);
-    return rc;
+    goto cleanup;
   }
-  free(scheme);
-  free(path);
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   if (g_mock_lsquic_res_alloc_fail) {
-    free(host);
-    free(st.tx.data);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 #endif
   *res = (struct HttpResponse *)calloc(1, sizeof(**res));
   if (!*res) {
-    free(host);
-    free(st.tx.data);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   if (g_mock_lsquic_res_init_fail) {
     free(*res);
     *res = NULL;
-    free(host);
-    free(st.tx.data);
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
+    rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+    goto cleanup;
   }
 #endif
   rc = http_response_init(*res);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     free(*res);
     *res = NULL;
-    free(host);
-    free(st.tx.data);
-    return rc;
+    goto cleanup;
   }
 
   conn_host = ctx->proxy_host ? ctx->proxy_host : host;
@@ -1575,134 +1559,98 @@ lsq_send_quic_once(struct HttpTransportContext *ctx,
 
 #if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
     defined(C_ABSTRACT_HTTP_HAVE_REAL_LSQUIC)
-  {
-    struct addrinfo hints;
-    struct addrinfo *ai = NULL;
-    struct sockaddr_storage local_ss;
-    socklen_t local_len = (socklen_t)sizeof(local_ss);
-    char port_str[16];
-    int sfd;
-    unsigned int elapsed = 0;
-    unsigned int budget = ctx->timeout_ms > 0 ? ctx->timeout_ms : 15000U;
-
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
+  budget = ctx->timeout_ms > 0 ? ctx->timeout_ms : 15000U;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_DGRAM;
 #if defined(_MSC_VER) && !defined(__INTEL_COMPILER)
-    sprintf_s(port_str, sizeof(port_str), "%u", (unsigned int)conn_port);
+  sprintf_s(port_str, sizeof(port_str), "%u", (unsigned int)conn_port);
 #else
-    c89stringutils_snprintf(port_str, sizeof(port_str), "%u",
-                            (unsigned int)conn_port);
+  c89stringutils_snprintf(port_str, sizeof(port_str), "%u",
+                          (unsigned int)conn_port);
 #endif
-    if (getaddrinfo(conn_host, port_str, &hints, &ai) != 0 || !ai) {
-      free(host);
-      free(st.tx.data);
-      return lsq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_HOSTUNREACH);
-    }
-    sfd = (int)socket(ai->ai_family, SOCK_DGRAM, 0);
-    if (sfd < 0) {
-      freeaddrinfo(ai);
-      free(host);
-      free(st.tx.data);
-      return lsq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_IO);
-    }
-    memset(&local_ss, 0, sizeof(local_ss));
-    local_ss.ss_family = ai->ai_family;
-    if (bind(sfd, (struct sockaddr *)&local_ss, (socklen_t)ai->ai_addrlen) !=
-            0 ||
-        getsockname(sfd, (struct sockaddr *)&local_ss, &local_len) != 0) {
-#if defined(_WIN32)
-      closesocket(sfd);
-#else
-      close(sfd);
-#endif
-      freeaddrinfo(ai);
-      free(host);
-      free(st.tx.data);
-      return lsq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_IO);
-    }
-    ctx->udp_fd = sfd;
-    ctx->active_batch.streams = &st;
-    ctx->active_batch.count = 1;
-    ctx->active_batch.next_idx = 0;
+  if (getaddrinfo(conn_host, port_str, &hints, &ai) != 0 || !ai) {
+    rc = C_ABSTRACT_HTTP_ERR_HOSTUNREACH;
+    goto cleanup;
+  }
+  sfd = (int)socket(ai->ai_family, SOCK_DGRAM, 0);
+  if (sfd < 0) {
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
+  memset(&local_ss, 0, sizeof(local_ss));
+  local_ss.ss_family = ai->ai_family;
+  if (bind(sfd, (struct sockaddr *)&local_ss, (socklen_t)ai->ai_addrlen) != 0 ||
+      getsockname(sfd, (struct sockaddr *)&local_ss, &local_len) != 0) {
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
+  }
+  ctx->udp_fd = sfd;
+  ctx->active_batch.streams = &st;
+  ctx->active_batch.count = 1;
+  ctx->active_batch.next_idx = 0;
 
-    conn = lsquic_engine_connect(ctx->engine, N_LSQVER,
-                                 (struct sockaddr *)&local_ss, ai->ai_addr, ctx,
-                                 NULL, conn_host, 0, NULL, 0, NULL, 0);
-    free(host);
-    if (!conn) {
-      ctx->active_batch.streams = NULL;
-      ctx->udp_fd = -1;
-#if defined(_WIN32)
-      closesocket(sfd);
-#else
-      close(sfd);
-#endif
-      freeaddrinfo(ai);
-      free(st.tx.data);
-      return lsq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_CONNREFUSED);
-    }
+  conn = lsquic_engine_connect(ctx->engine, N_LSQVER,
+                               (struct sockaddr *)&local_ss, ai->ai_addr, ctx,
+                               NULL, conn_host, 0, NULL, 0, NULL, 0);
+  if (!conn) {
+    rc = C_ABSTRACT_HTTP_ERR_CONNREFUSED;
+    goto cleanup;
+  }
 
-    lsquic_conn_make_stream(conn);
+  lsquic_conn_make_stream(conn);
+  lsquic_engine_process_conns(ctx->engine);
+  if (lsquic_engine_has_unsent_packets(ctx->engine)) {
+    lsquic_engine_send_unsent_packets(ctx->engine);
+  }
+
+  while (!st.done && st.err == C_ABSTRACT_HTTP_SUCCESS && elapsed < budget) {
+    fd_set rfds;
+    struct timeval tv;
+    int diff_us = 50000;
+    int has_tick;
+    int sel;
+    has_tick = lsquic_engine_earliest_adv_tick(ctx->engine, &diff_us);
+    if (!has_tick) {
+      diff_us = 25000;
+    } else if (diff_us < 1000) {
+      diff_us = 1000;
+    } else if (diff_us > 50000) {
+      diff_us = 50000;
+    }
+    FD_ZERO(&rfds);
+    FD_SET(sfd, &rfds);
+    tv.tv_sec = diff_us / 1000000;
+    tv.tv_usec = diff_us % 1000000;
+    sel = select(sfd + 1, &rfds, NULL, NULL, &tv);
+    if (sel > 0 && FD_ISSET(sfd, &rfds)) {
+      uint8_t rbuf[1500];
+      struct sockaddr_storage peer_from;
+      socklen_t from_len = (socklen_t)sizeof(peer_from);
+      long nr = (long)recvfrom(sfd, (char *)rbuf, sizeof(rbuf), 0,
+                               (struct sockaddr *)&peer_from, &from_len);
+      if (nr > 0) {
+        int pkt_rc = lsquic_engine_packet_in(
+            ctx->engine, rbuf, (size_t)nr, (struct sockaddr *)&local_ss,
+            (struct sockaddr *)&peer_from, ctx, 0);
+        if (pkt_rc < 0) {
+          LOG_DEBUG("http_lsquic_send: packet_in returned %d", pkt_rc);
+        }
+      }
+    } else {
+      elapsed += (unsigned int)((diff_us + 999) / 1000);
+    }
     lsquic_engine_process_conns(ctx->engine);
     if (lsquic_engine_has_unsent_packets(ctx->engine)) {
       lsquic_engine_send_unsent_packets(ctx->engine);
     }
+  }
 
-    while (!st.done && st.err == C_ABSTRACT_HTTP_SUCCESS && elapsed < budget) {
-      fd_set rfds;
-      struct timeval tv;
-      int diff_us = 50000;
-      int has_tick;
-      int sel;
-      has_tick = lsquic_engine_earliest_adv_tick(ctx->engine, &diff_us);
-      if (!has_tick) {
-        diff_us = 25000;
-      } else if (diff_us < 1000) {
-        diff_us = 1000;
-      } else if (diff_us > 50000) {
-        diff_us = 50000;
-      }
-      FD_ZERO(&rfds);
-      FD_SET(sfd, &rfds);
-      tv.tv_sec = diff_us / 1000000;
-      tv.tv_usec = diff_us % 1000000;
-      sel = select(sfd + 1, &rfds, NULL, NULL, &tv);
-      if (sel > 0 && FD_ISSET(sfd, &rfds)) {
-        uint8_t rbuf[1500];
-        struct sockaddr_storage peer_from;
-        socklen_t from_len = (socklen_t)sizeof(peer_from);
-        long nr = (long)recvfrom(sfd, (char *)rbuf, sizeof(rbuf), 0,
-                                 (struct sockaddr *)&peer_from, &from_len);
-        if (nr > 0) {
-          int pkt_rc = lsquic_engine_packet_in(
-              ctx->engine, rbuf, (size_t)nr, (struct sockaddr *)&local_ss,
-              (struct sockaddr *)&peer_from, ctx, 0);
-          if (pkt_rc < 0) {
-            LOG_DEBUG("http_lsquic_send: packet_in returned %d", pkt_rc);
-          }
-        }
-      } else {
-        elapsed += (unsigned int)((diff_us + 999) / 1000);
-      }
-      lsquic_engine_process_conns(ctx->engine);
-      if (lsquic_engine_has_unsent_packets(ctx->engine)) {
-        lsquic_engine_send_unsent_packets(ctx->engine);
-      }
-    }
-
-    lsquic_conn_close(conn);
-    lsquic_engine_process_conns(ctx->engine);
-    ctx->udp_fd = -1;
-#if defined(_WIN32)
-    closesocket(sfd);
-#else
-    close(sfd);
-#endif
-    freeaddrinfo(ai);
-    if (!st.done && st.err == C_ABSTRACT_HTTP_SUCCESS) {
-      st.err = C_ABSTRACT_HTTP_ERR_TIMEOUT;
-    }
+  lsquic_conn_close(conn);
+  conn = NULL;
+  lsquic_engine_process_conns(ctx->engine);
+  if (!st.done && st.err == C_ABSTRACT_HTTP_SUCCESS) {
+    st.err = C_ABSTRACT_HTTP_ERR_TIMEOUT;
   }
 #else
   memset(&peer_sa, 0, sizeof(peer_sa));
@@ -1716,32 +1664,51 @@ lsq_send_quic_once(struct HttpTransportContext *ctx,
   conn =
       lsquic_engine_connect(ctx->engine, 0, NULL, (struct sockaddr *)&peer_sa,
                             ctx, NULL, conn_host, 0, NULL, 0, NULL, 0);
-  free(host);
   if (!conn) {
-    ctx->active_batch.streams = NULL;
-    free(st.tx.data);
-    return lsq_cleanup_failed_res(res, C_ABSTRACT_HTTP_ERR_CONNREFUSED);
+    rc = C_ABSTRACT_HTTP_ERR_CONNREFUSED;
+    goto cleanup;
   }
 
   lsquic_conn_make_stream(conn);
   lsquic_engine_process_conns(ctx->engine);
   lsquic_conn_close(conn);
+  conn = NULL;
 #endif
 
-  ctx->active_batch.streams = NULL;
-  free(st.tx.data);
-
   if (st.err != C_ABSTRACT_HTTP_SUCCESS) {
-    free(st.rx.data);
-    return lsq_cleanup_failed_res(res, st.err);
+    rc = st.err;
+    goto cleanup;
   }
 
   rc = lsq_decode_response(ctx, req, st.rx.data, st.rx.len, *res);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(st.rx.data);
+    goto cleanup;
+  }
+
+cleanup:;
+  ctx->active_batch.streams = NULL;
+#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
+    defined(C_ABSTRACT_HTTP_HAVE_REAL_LSQUIC)
+  ctx->udp_fd = -1;
+  if (sfd >= 0) {
+#if defined(_WIN32)
+    closesocket(sfd);
+#else
+    close(sfd);
+#endif
+  }
+  if (ai) {
+    freeaddrinfo(ai);
+  }
+#endif
+  free(scheme);
+  free(host);
+  free(path);
+  free(st.tx.data);
+  free(st.rx.data);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     return lsq_cleanup_failed_res(res, rc);
   }
-  free(st.rx.data);
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -1799,7 +1766,11 @@ http_lsquic_send(struct HttpTransportContext *ctx,
   c_abstract_http_error_t rc;
 
   cah_cppcheck_mut_ptr((void *)ctx);
-  if (!ctx || !req || !res || !ctx->is_configured || !ctx->engine) {
+  if (!ctx || !req || !res) {
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  *res = NULL;
+  if (!ctx->is_configured || !ctx->engine) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
 
@@ -1861,6 +1832,8 @@ struct lsq_multi_batch {
   struct lsquic_stream_ctx *streams;
   /** @brief Non-zero when caller supplied loop */
   int caller_loop;
+  /** @brief Non-zero once `lsq_multi_tick_cb` has begun executing */
+  int tick_fired;
   /** @brief First observed error */
   c_abstract_http_error_t first_err;
 };
@@ -1911,6 +1884,8 @@ lsq_settle_single_slot(struct ModalityEventLoop *loop,
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
+#if defined(C_ABSTRACT_HTTP_TEST_OOM) &&                                       \
+    !defined(C_ABSTRACT_HTTP_HAVE_REAL_LSQUIC)
 /**
  * @brief Free stream buffers across `[start_slot .. end_slot]`, settle
  * `futures[fail_idx]`, and stop caller loop if set.
@@ -1940,19 +1915,25 @@ lsq_abort_mux_slot(struct ModalityEventLoop *loop, struct lsq_multi_batch *b,
     free(sk->path);
     sk->scheme = sk->host = sk->path = NULL;
     if (sk->res) {
-      c_abstract_http_error_t frc = http_response_free(sk->res);
-      free(sk->res);
+      struct HttpResponse *tmp_r = sk->res;
+      c_abstract_http_error_t saved_rc = out_rc;
       sk->res = NULL;
-      if (frc != C_ABSTRACT_HTTP_SUCCESS) {
-        out_rc = frc;
+      out_rc = http_response_free(tmp_r);
+      if (out_rc != C_ABSTRACT_HTTP_SUCCESS) {
+        free(tmp_r);
+        goto lsq_abort_next_slot;
       }
+      out_rc = saved_rc;
+      free(tmp_r);
     }
+  lsq_abort_next_slot:;
   }
   b->futures[fail_idx]->response = NULL;
   b->futures[fail_idx]->error_code = out_rc;
   b->futures[fail_idx]->is_ready = 1;
   return lsq_stop_batch_on_err(loop, b, out_rc);
 }
+#endif
 
 /**
  * @brief Event-loop tick callback multiplexing `N` concurrent streams via
@@ -1969,6 +1950,8 @@ lsq_multi_tick_cb(struct ModalityEventLoop *loop, int timer_id,
   size_t i = 0;
   c_abstract_http_error_t rc;
   (void)timer_id;
+
+  b->tick_fired = 1;
 
   while (i < b->multi->count) {
     const struct HttpRequest *req_i = b->multi->requests[i];
@@ -2175,9 +2158,31 @@ NO_DISCARD static c_abstract_http_error_t lsq_multi_finish_loop(
 }
 
 /**
+ * @brief Initialize an internal `ModalityEventLoop` and schedule
+ * `lsq_multi_tick_cb` when an external caller loop lacks timer or `run`
+ * support.
+ * @param batch Active multi-request batch coordinator.
+ * @param out_owned_loop Output pointer receiving the newly created loop.
+ * @param out_timer_id Output pointer receiving the scheduled timer ID.
+ * @return C_ABSTRACT_HTTP_SUCCESS or error enum.
+ */
+NO_DISCARD static c_abstract_http_error_t
+lsq_fallback_owned_loop(struct lsq_multi_batch *batch,
+                        struct ModalityEventLoop **out_owned_loop,
+                        int *out_timer_id) {
+  c_abstract_http_error_t rc = http_loop_init(out_owned_loop);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return rc;
+  }
+  batch->caller_loop = 0;
+  return http_loop_add_timer(*out_owned_loop, 0, lsq_multi_tick_cb, batch,
+                             out_timer_id);
+}
+
+/**
  * @brief Schedule and drive `lsq_multi_tick_cb` on `active_loop` (falling back
- * to an internal `owned_loop` when caller supplied a wakeup-only external
- * loop).
+ * to an internal `owned_loop` when caller supplied an external loop without
+ * timer or `run` support).
  * @param loop Caller loop or NULL.
  * @param batch Initialized batch coordinator.
  * @param slots Slot metadata array (freed before returning).
@@ -2206,27 +2211,49 @@ lsq_run_multi_loop(struct ModalityEventLoop *loop,
 
   rc = http_loop_add_timer(active_loop, 0, lsq_multi_tick_cb, batch, &timer_id);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    if (rc == C_ABSTRACT_HTTP_ERR_NOTSUP && loop != NULL) {
-      c_abstract_http_error_t t_rc;
-      c_abstract_http_error_t init_rc = http_loop_init(&owned_loop);
-      if (init_rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(streams);
-        free(slots);
-        return init_rc;
-      }
-      batch->caller_loop = 0;
-      t_rc = http_loop_add_timer(owned_loop, 0, lsq_multi_tick_cb, batch,
-                                 &timer_id);
-      if (t_rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return lsq_multi_finish_loop(owned_loop, NULL, slots, streams, t_rc);
-      }
-      active_loop = owned_loop;
-    } else {
+    if (C_ABSTRACT_HTTP_ERR_NOTSUP != rc || loop == NULL) {
       return lsq_multi_finish_loop(owned_loop, loop, slots, streams, rc);
     }
+    goto lsq_init_fallback_loop;
   }
+  goto lsq_run_active_loop;
 
-  run_rc = http_loop_run(active_loop);
+lsq_init_fallback_loop:;
+  rc = lsq_fallback_owned_loop(batch, &owned_loop, &timer_id);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    return lsq_multi_finish_loop(owned_loop, NULL, slots, streams, rc);
+  }
+  active_loop = owned_loop;
+
+lsq_run_active_loop:;
+  for (;;) {
+    run_rc = http_loop_run(active_loop);
+    if (run_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      if (batch->tick_fired) {
+        goto lsq_after_run_loop;
+      }
+      {
+        c_abstract_http_error_t cancel_rc =
+            http_loop_cancel_timer(active_loop, timer_id);
+        if (cancel_rc != C_ABSTRACT_HTTP_SUCCESS) {
+          return lsq_multi_finish_loop(owned_loop,
+                                       batch->caller_loop ? loop : NULL, slots,
+                                       streams, cancel_rc);
+        }
+      }
+      if (C_ABSTRACT_HTTP_ERR_NOTSUP == run_rc && loop != NULL && !owned_loop) {
+        rc = lsq_fallback_owned_loop(batch, &owned_loop, &timer_id);
+        if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+          return lsq_multi_finish_loop(owned_loop, NULL, slots, streams, rc);
+        }
+        active_loop = owned_loop;
+        continue;
+      }
+      goto lsq_after_run_loop;
+    }
+    break;
+  }
+lsq_after_run_loop:;
   if (run_rc != C_ABSTRACT_HTTP_SUCCESS) {
     return lsq_multi_finish_loop(
         owned_loop, batch->caller_loop ? loop : NULL, slots, streams,
@@ -2243,6 +2270,7 @@ NO_DISCARD c_abstract_http_error_t http_lsquic_send_multi(
   struct lsq_multi_slot *slots;
   struct lsquic_stream_ctx *streams;
   struct lsq_multi_batch batch;
+  size_t i;
   c_abstract_http_error_t rc;
   cah_cppcheck_mut_ptr((void *)ctx);
 
@@ -2254,6 +2282,14 @@ NO_DISCARD c_abstract_http_error_t http_lsquic_send_multi(
       return http_loop_wakeup(loop);
     }
     return C_ABSTRACT_HTTP_SUCCESS;
+  }
+  if (!multi->requests) {
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  for (i = 0; i < multi->count; ++i) {
+    if (!futures[i]) {
+      return C_ABSTRACT_HTTP_ERR_INVAL;
+    }
   }
 
   slots = (struct lsq_multi_slot *)calloc(multi->count, sizeof(*slots));
