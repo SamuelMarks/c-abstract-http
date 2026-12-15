@@ -286,6 +286,7 @@ NO_DISCARD c_abstract_http_error_t mock_server_init(MockServerPtr *out) {
 
   s = (struct MockServer_ *)calloc(1, sizeof(struct MockServer_));
   if (!s) {
+    platform_cleanup();
     if (out)
       *out = NULL;
     return C_ABSTRACT_HTTP_ERR_NOMEM;
@@ -397,21 +398,18 @@ NO_DISCARD c_abstract_http_error_t mock_server_start(MockServerPtr server) {
 
   if (bind(server->server_fd, (struct sockaddr *)&addr, sizeof(addr)) ==
       SOCK_ERROR) {
-    close_socket(server->server_fd);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
 
   /* Listen */
   if (listen(server->server_fd, SOMAXCONN) == SOCK_ERROR) {
-    close_socket(server->server_fd);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
 
   /* Retrieve assigned port */
   if (getsockname(server->server_fd, (struct sockaddr *)&addr, &addr_len) ==
       SOCK_ERROR) {
-    close_socket(server->server_fd);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
   server->port = math_portable_ntohs(addr.sin_port);
 
@@ -425,22 +423,27 @@ NO_DISCARD c_abstract_http_error_t mock_server_start(MockServerPtr server) {
     server->thread = (HANDLE)th_handle;
   }
   if (server->thread == 0) {
-    server->running = 0;
-    close_socket(server->server_fd);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
   sleep_ms(50);
 #else
   if (pthread_create(&server->thread, NULL, math_server_thread_func, server) !=
       0) {
-    server->running = 0;
-    close_socket(server->server_fd);
-    return C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
   sleep_ms(10);
 #endif
 
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  server->running = 0;
+  server->port = 0;
+  if (server->server_fd != INVALID_SOCK) {
+    close_socket(server->server_fd);
+    server->server_fd = INVALID_SOCK;
+  }
+  return C_ABSTRACT_HTTP_ERR_IO;
 }
 
 int math_mock_server_get_port(MockServerPtr server) {

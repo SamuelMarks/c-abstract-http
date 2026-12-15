@@ -1448,6 +1448,10 @@ TEST test_fetch_nonblocking_pipe_multiplexing(void) {
     g_mock_fetch_env_fail = 8;
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_fetch_send(ctx, &req1, &res));
     g_mock_fetch_env_fail = 8;
+    g_mock_response_free_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_fetch_send(ctx, &req1, &res));
+    g_mock_response_free_fail = 0;
+    g_mock_fetch_env_fail = 8;
     g_mock_fetch_req_fail = 1;
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_fetch_send(ctx, &req1, &res));
     g_mock_fetch_req_fail = 0;

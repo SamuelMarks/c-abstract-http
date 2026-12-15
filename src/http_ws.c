@@ -198,18 +198,27 @@ ws_read_chunk_cb(void *user_data, void *buf, size_t buf_len, size_t *out_read) {
 }
 
 /**
- * @brief Close a raw socket descriptor and return `orig_rc`.
+ * @brief Close a raw socket descriptor (balancing Winsock ref if owned) and
+ * return `orig_rc`.
+ * @param sctx WebSocket stream context.
  * @param fd Socket descriptor to close.
  * @param orig_rc Status enum to return.
  * @return `orig_rc`.
  */
 NO_DISCARD static c_abstract_http_error_t
-ws_close_fd_and_return(int fd, c_abstract_http_error_t orig_rc) {
+ws_close_fd_and_return(struct ws_stream_ctx *sctx, int fd,
+                       c_abstract_http_error_t orig_rc) {
 #if defined(_WIN32)
   closesocket((SOCKET)fd);
+  if (sctx && sctx->wsa_started) {
+    sctx->wsa_started = 0;
+    WSACleanup();
+  }
 #elif !defined(__MSDOS__) && !defined(__DOS__) && !defined(DOS)
+  (void)sctx;
   close(fd);
 #else
+  (void)sctx;
   (void)fd;
 #endif
   return orig_rc;
@@ -232,15 +241,15 @@ ws_detach_and_close_fd(struct ws_stream_ctx *sctx,
     sctx->upgraded_fd = -1;
     rm_rc = http_loop_remove_fd(sctx->loop, fd);
     if (rm_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return ws_close_fd_and_return(fd, rm_rc);
+      return ws_close_fd_and_return(sctx, fd, rm_rc);
     }
-    return ws_close_fd_and_return(fd, orig_rc);
+    return ws_close_fd_and_return(sctx, fd, orig_rc);
   }
   if (sctx->has_upgraded_fd) {
     int fd = sctx->upgraded_fd;
     sctx->has_upgraded_fd = 0;
     sctx->upgraded_fd = -1;
-    return ws_close_fd_and_return(fd, orig_rc);
+    return ws_close_fd_and_return(sctx, fd, orig_rc);
   }
   return orig_rc;
 }
@@ -365,10 +374,12 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_init(
   char key[25] = {0};
   c_abstract_http_error_t res = C_ABSTRACT_HTTP_SUCCESS;
   int created_ctx = 0;
+  size_t orig_hdr_count = 0;
 
   if (!req)
     return C_ABSTRACT_HTTP_ERR_INVAL;
 
+  orig_hdr_count = req->headers.count;
   created_ctx = (req->ws_ctx == NULL) ? 1 : 0;
   if (!req->ws_ctx) {
     struct ws_stream_ctx *sctx =
@@ -470,6 +481,13 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_ws_init(
   return C_ABSTRACT_HTTP_SUCCESS;
 
 cleanup:
+  while (req->headers.count > orig_hdr_count) {
+    req->headers.count--;
+    free(req->headers.headers[req->headers.count].key);
+    req->headers.headers[req->headers.count].key = NULL;
+    free(req->headers.headers[req->headers.count].value);
+    req->headers.headers[req->headers.count].value = NULL;
+  }
   if (created_ctx && req->ws_ctx) {
     struct ws_stream_ctx *sctx = (struct ws_stream_ctx *)req->ws_ctx;
     c_abstract_http_error_t frc;
@@ -1295,10 +1313,10 @@ ws_close_tls_and_fd(const struct HttpRawTlsHooks *hooks, void *tls_sess, int fd,
   if (tls_sess && hooks && hooks->close) {
     c_abstract_http_error_t trc = hooks->close(tls_sess);
     if (trc != C_ABSTRACT_HTTP_SUCCESS) {
-      return ws_close_fd_and_return(fd, trc);
+      return ws_close_fd_and_return(NULL, fd, trc);
     }
   }
-  return ws_close_fd_and_return(fd, orig_rc);
+  return ws_close_fd_and_return(NULL, fd, orig_rc);
 }
 
 /**
@@ -1873,18 +1891,36 @@ ws_perform_101_handshake(const struct HttpRequest *req,
 
   sctx->tls_session = tls_sess;
   sctx->tls_want = 0;
+#if defined(_WIN32)
+  sctx->wsa_started = wsa_started;
+#endif
   *out_fd = sock_fd;
   return C_ABSTRACT_HTTP_SUCCESS;
 
 cleanup:
+  if (sock_fd >= 0) {
+#if defined(_WIN32)
+    c_abstract_http_error_t cl_rc =
+        ws_close_tls_and_fd(&sctx->tls_hooks, tls_sess, sock_fd, rc);
+    if (cl_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      if (wsa_started) {
+        WSACleanup();
+      }
+      return cl_rc;
+    }
+    if (wsa_started) {
+      WSACleanup();
+    }
+    return rc;
+#else
+    return ws_close_tls_and_fd(&sctx->tls_hooks, tls_sess, sock_fd, rc);
+#endif
+  }
 #if defined(_WIN32)
   if (wsa_started) {
     WSACleanup();
   }
 #endif
-  if (sock_fd >= 0) {
-    return ws_close_tls_and_fd(&sctx->tls_hooks, tls_sess, sock_fd, rc);
-  }
   return rc;
 }
 #endif
@@ -2016,6 +2052,12 @@ ws_async_cleanup_ctx:;
     if (fr_rc != C_ABSTRACT_HTTP_SUCCESS) {
       return fr_rc;
     }
+  } else {
+    sctx->owner_req = NULL;
+    sctx->user_on_msg = NULL;
+    sctx->user_on_err = NULL;
+    sctx->user_on_close = NULL;
+    sctx->user_cb_data = NULL;
   }
   return (cl_rc != C_ABSTRACT_HTTP_SUCCESS) ? cl_rc : rc;
 #endif
@@ -2349,7 +2391,10 @@ c_abstract_http_ws_close(struct HttpRequest *req, int status_code) {
   unsigned char payload[2];
   uint16_t net_status = math_ws_htons((uint16_t)status_code);
   int should_close = 0;
-  c_abstract_http_error_t rc;
+  int send_failed = 0;
+  int locked = 0;
+  c_abstract_http_error_t first_err = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
   if (!req || !req->ws_ctx)
     return C_ABSTRACT_HTTP_ERR_INVAL;
   sctx = (struct ws_stream_ctx *)req->ws_ctx;
@@ -2358,34 +2403,54 @@ c_abstract_http_ws_close(struct HttpRequest *req, int status_code) {
   rc =
       c_abstract_http_ws_send(req, C_ABSTRACT_HTTP_WS_OPCODE_CLOSE, payload, 2);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    first_err = rc;
+    send_failed = 1;
+    goto ws_close_mark_state;
   }
 
+ws_close_mark_state:;
   rc = abstract_http_mutex_lock(sctx->mutex);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    if (first_err == C_ABSTRACT_HTTP_SUCCESS) {
+      first_err = rc;
+    }
+    should_close = sctx->has_upgraded_fd ? 1 : 0;
+    goto ws_close_socket;
   }
+  locked = 1;
   sctx->close_requested = 1;
-  should_close = (sctx->has_upgraded_fd && sctx->queue_len == 0) ? 1 : 0;
+  should_close =
+      (sctx->has_upgraded_fd && (sctx->queue_len == 0 || send_failed)) ? 1 : 0;
   rc = abstract_http_cond_signal(sctx->cond);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    c_abstract_http_error_t u_rc = abstract_http_mutex_unlock(sctx->mutex);
-    if (u_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      LOG_DEBUG("c_abstract_http_ws_close: unlock error %d", (int)u_rc);
-      return u_rc;
+    if (first_err == C_ABSTRACT_HTTP_SUCCESS) {
+      first_err = rc;
     }
-    return rc;
-  }
-  rc = abstract_http_mutex_unlock(sctx->mutex);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto ws_close_unlock;
   }
 
+ws_close_unlock:;
+  if (locked) {
+    rc = abstract_http_mutex_unlock(sctx->mutex);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      LOG_DEBUG("c_abstract_http_ws_close: unlock error %d", (int)rc);
+      if (first_err == C_ABSTRACT_HTTP_SUCCESS) {
+        first_err = rc;
+      }
+      goto ws_close_socket;
+    }
+  }
+
+ws_close_socket:;
   if (should_close) {
-    return ws_close_upgraded_socket(sctx);
+    rc = ws_close_upgraded_socket(sctx);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      return (C_ABSTRACT_HTTP_SUCCESS != first_err) ? first_err : rc;
+    }
   }
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+  return (C_ABSTRACT_HTTP_SUCCESS != first_err) ? first_err
+                                                : C_ABSTRACT_HTTP_SUCCESS;
 }
 
 /** @brief Register or clear custom TLS hooks on a WebSocket request */

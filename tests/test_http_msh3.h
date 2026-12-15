@@ -164,18 +164,25 @@ TEST test_msh3_global_lifecycle(void) {
   rc = http_msh3_global_init();
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
   g_mock_msh3_global_lock_fail = 0;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_msh3_global_cleanup());
 
-  /* Lock failure on initialized mutex in global_init */
+  /* Lock failure on newly created mutex in global_init self-cleans mutex */
   g_mock_mutex_fail = 1;
   rc = http_msh3_global_init();
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
   g_mock_mutex_fail = 0;
-
-  rc = http_msh3_global_cleanup();
-  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, rc);
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_msh3_global_cleanup());
 
   rc = http_msh3_global_init();
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, rc);
+
+  /* Second init failing on lock or unlock leaves first init intact */
+  g_mock_mutex_fail = 1;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_msh3_global_init());
+  g_mock_mutex_fail = 0;
+  g_mock_mutex_fail = 2;
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_msh3_global_init());
+  g_mock_mutex_fail = 0;
 
   g_mock_msh3_global_lock_fail = 1;
   rc = http_msh3_global_cleanup();
@@ -204,14 +211,20 @@ TEST test_msh3_global_lifecycle(void) {
   rc = http_msh3_global_init();
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, rc);
   g_mock_msh3_api_open_fail = 0;
-  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_msh3_global_cleanup());
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_msh3_global_cleanup());
+
+  g_mock_msh3_api_open_fail = 1;
+  g_mock_mutex_free_fail = 1;
+  rc = http_msh3_global_init();
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
+  g_mock_msh3_api_open_fail = 0;
+  g_mock_mutex_free_fail = 0;
 
   g_mock_mutex_fail = 2;
   rc = http_msh3_global_init();
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, rc);
   g_mock_mutex_fail = 0;
-  rc = http_msh3_global_cleanup();
-  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, rc);
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_msh3_global_cleanup());
 
   g_mock_msh3_api_open_fail = 1;
   g_mock_mutex_fail = 2;
@@ -219,8 +232,7 @@ TEST test_msh3_global_lifecycle(void) {
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, rc);
   g_mock_msh3_api_open_fail = 0;
   g_mock_mutex_fail = 0;
-  rc = http_msh3_global_cleanup();
-  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, rc);
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, http_msh3_global_cleanup());
 #endif
 
   PASS();
@@ -1268,6 +1280,17 @@ TEST test_msh3_tls_redirects_clen_and_fallback(void) {
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, mock_server_destroy(srv));
   }
 #endif
+
+  {
+    struct HttpMultiRequest mm;
+    struct HttpFuture *nfuts[1];
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_init(&mm));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&mm, &req));
+    nfuts[0] = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              http_msh3_send_multi(ctx, NULL, &mm, nfuts));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&mm));
+  }
 
   req.url = NULL;
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));

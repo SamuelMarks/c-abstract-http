@@ -13,6 +13,7 @@
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
+/** @brief Exclude rarely-used APIs from Win32 headers */
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
@@ -39,6 +40,25 @@
 #endif
 /* clang-format on */
 
+#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
+    defined(C_ABSTRACT_HTTP_HAVE_REAL_XQUIC)
+#if defined(_WIN32)
+/** @brief Platform UDP socket descriptor type */
+typedef SOCKET xq_udp_sock_t;
+/** @brief Invalid UDP socket sentinel */
+#define XQ_INVALID_SOCK INVALID_SOCKET
+/** @brief Close UDP socket descriptor */
+#define XQ_CLOSE_SOCK(s) closesocket(s)
+#else
+/** @brief Platform UDP socket descriptor type */
+typedef int xq_udp_sock_t;
+/** @brief Invalid UDP socket sentinel */
+#define XQ_INVALID_SOCK (-1)
+/** @brief Close UDP socket descriptor */
+#define XQ_CLOSE_SOCK(s) close(s)
+#endif
+#endif
+
 /** @brief Reference count for Alibaba xquic global initialization */
 static int g_xquic_init_count = 0;
 
@@ -53,7 +73,9 @@ struct HttpTransportContext {
 #if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
     defined(C_ABSTRACT_HTTP_HAVE_REAL_XQUIC)
   /** @brief Active UDP socket descriptor for real xquic packet I/O */
-  int udp_fd;
+  xq_udp_sock_t udp_fd;
+  /** @brief Active xquic stream pointer cleared on stream_close_notify */
+  xqc_stream_t *active_stream;
   /** @brief Active stream receive buffer populated by xquic read callback */
   struct xq_h3_buf *active_rx;
   /** @brief Non-zero once FIN received on active stream */
@@ -907,8 +929,10 @@ static int xq_real_stream_read_notify(xqc_stream_t *stream, void *user_data) {
  * @return 0.
  */
 static int xq_real_stream_close_notify(xqc_stream_t *stream, void *user_data) {
-  (void)stream;
-  (void)user_data;
+  struct HttpTransportContext *ctx = (struct HttpTransportContext *)user_data;
+  if (ctx && ctx->active_stream == stream) {
+    ctx->active_stream = NULL;
+  }
   return 0;
 }
 #endif
@@ -949,7 +973,7 @@ http_xquic_context_init(struct HttpTransportContext **ctx) {
     xqc_config_t ecfg;
     xqc_app_proto_callbacks_t ap_cbs;
 
-    c->udp_fd = -1;
+    c->udp_fd = XQ_INVALID_SOCK;
     memset(&ssl_cfg, 0, sizeof(ssl_cfg));
     ssl_cfg.ciphers = XQC_TLS_CIPHERS;
     ssl_cfg.groups = XQC_TLS_GROUPS;
@@ -1327,8 +1351,10 @@ xq_send_quic_once(struct HttpTransportContext *ctx,
   struct sockaddr_storage local_ss;
   socklen_t local_len = (socklen_t)sizeof(local_ss);
   char port_str[16];
-  int sfd = -1;
+  xq_udp_sock_t sfd = XQ_INVALID_SOCK;
   const xqc_cid_t *cid = NULL;
+  xqc_cid_t cid_copy;
+  int has_cid = 0;
   long elapsed = 0;
   long budget;
 #endif
@@ -1389,8 +1415,8 @@ xq_send_quic_once(struct HttpTransportContext *ctx,
     rc = C_ABSTRACT_HTTP_ERR_HOSTUNREACH;
     goto cleanup;
   }
-  sfd = (int)socket(ai->ai_family, SOCK_DGRAM, 0);
-  if (sfd < 0) {
+  sfd = socket(ai->ai_family, SOCK_DGRAM, 0);
+  if (sfd == XQ_INVALID_SOCK) {
     rc = C_ABSTRACT_HTTP_ERR_IO;
     goto cleanup;
   }
@@ -1417,11 +1443,14 @@ xq_send_quic_once(struct HttpTransportContext *ctx,
     rc = C_ABSTRACT_HTTP_ERR_CONNREFUSED;
     goto cleanup;
   }
-  stream = xqc_stream_create(ctx->engine, cid, NULL, ctx);
+  cid_copy = *cid;
+  has_cid = 1;
+  stream = xqc_stream_create(ctx->engine, &cid_copy, NULL, ctx);
   if (!stream) {
     rc = C_ABSTRACT_HTTP_ERR_IO;
     goto cleanup;
   }
+  ctx->active_stream = stream;
   xqc_engine_main_logic(ctx->engine);
 
   while (!ctx->active_fin && ctx->active_err == C_ABSTRACT_HTTP_SUCCESS &&
@@ -1433,7 +1462,7 @@ xq_send_quic_once(struct HttpTransportContext *ctx,
     FD_SET(sfd, &rfds);
     tv.tv_sec = 0;
     tv.tv_usec = 50000;
-    sel = select(sfd + 1, &rfds, NULL, NULL, &tv);
+    sel = select((int)sfd + 1, &rfds, NULL, NULL, &tv);
     if (sel > 0 && FD_ISSET(sfd, &rfds)) {
       unsigned char rbuf[1500];
       struct sockaddr_storage peer_from;
@@ -1510,26 +1539,24 @@ xq_send_quic_once(struct HttpTransportContext *ctx,
 cleanup:;
 #if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
     defined(C_ABSTRACT_HTTP_HAVE_REAL_XQUIC)
-  if (stream) {
-    xqc_stream_close(stream);
+  if (ctx->active_stream) {
+    xqc_stream_t *s_to_close = ctx->active_stream;
+    ctx->active_stream = NULL;
+    xqc_stream_close(s_to_close);
   }
-  if (cid) {
-    int close_rc = (int)xqc_conn_close(ctx->engine, cid);
+  if (has_cid) {
+    int close_rc = (int)xqc_conn_close(ctx->engine, &cid_copy);
     if (close_rc != 0) {
       LOG_DEBUG("http_xquic_send: xqc_conn_close returned %d", close_rc);
     }
     xqc_engine_main_logic(ctx->engine);
   }
-  ctx->udp_fd = -1;
+  ctx->udp_fd = XQ_INVALID_SOCK;
   ctx->active_rx = NULL;
   ctx->active_tx = NULL;
   ctx->active_tx_len = 0;
-  if (sfd >= 0) {
-#if defined(_WIN32)
-    closesocket(sfd);
-#else
-    close(sfd);
-#endif
+  if (sfd != XQ_INVALID_SOCK) {
+    XQ_CLOSE_SOCK(sfd);
   }
   if (ai) {
     freeaddrinfo(ai);
@@ -1649,8 +1676,13 @@ NO_DISCARD c_abstract_http_error_t http_xquic_send_multi(
   size_t i;
   c_abstract_http_error_t rc;
 
-  if (!ctx || !multi || !futures) {
+  if (!ctx || !multi || !futures || (multi->count > 0 && !multi->requests)) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  for (i = 0; i < multi->count; ++i) {
+    if (!futures[i]) {
+      return C_ABSTRACT_HTTP_ERR_INVAL;
+    }
   }
 
   for (i = 0; i < multi->count; ++i) {

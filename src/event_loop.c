@@ -665,8 +665,9 @@ NO_DISCARD c_abstract_http_error_t http_loop_init_with_backend(
 #if defined(CAH_HAVE_EPOLL)
   if (l->backend == HTTP_LOOP_BACKEND_EPOLL) {
     struct epoll_event ev;
+    int ectl_rc;
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-    if (g_mock_native_mux_fail) {
+    if (g_mock_native_mux_fail == 1) {
       l->epoll_fd = -1;
     } else
 #endif
@@ -684,15 +685,27 @@ NO_DISCARD c_abstract_http_error_t http_loop_init_with_backend(
     memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN;
     ev.data.fd = l->wakeup_pipe[0];
-    epoll_ctl(l->epoll_fd, EPOLL_CTL_ADD, l->wakeup_pipe[0], &ev);
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+    if (g_mock_native_mux_fail == 2) {
+      ectl_rc = -1;
+    } else
+#endif
+    {
+      ectl_rc = epoll_ctl(l->epoll_fd, EPOLL_CTL_ADD, l->wakeup_pipe[0], &ev);
+    }
+    if (ectl_rc < 0) {
+      rc = C_ABSTRACT_HTTP_ERR_IO;
+      goto cleanup;
+    }
   }
 #endif
 #if defined(CAH_HAVE_KQUEUE)
   if (l->backend == HTTP_LOOP_BACKEND_KQUEUE) {
     struct kevent kev;
     struct timespec zts;
+    int kev_rc;
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-    if (g_mock_native_mux_fail) {
+    if (g_mock_native_mux_fail == 1) {
       l->kq_fd = -1;
     } else
 #endif
@@ -707,7 +720,18 @@ NO_DISCARD c_abstract_http_error_t http_loop_init_with_backend(
            0, 0, NULL);
     zts.tv_sec = 0;
     zts.tv_nsec = 0;
-    kevent(l->kq_fd, &kev, 1, NULL, 0, &zts);
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+    if (g_mock_native_mux_fail == 2) {
+      kev_rc = -1;
+    } else
+#endif
+    {
+      kev_rc = kevent(l->kq_fd, &kev, 1, NULL, 0, &zts);
+    }
+    if (kev_rc < 0) {
+      rc = C_ABSTRACT_HTTP_ERR_IO;
+      goto cleanup;
+    }
   }
 #endif
 #endif
@@ -718,10 +742,25 @@ NO_DISCARD c_abstract_http_error_t http_loop_init_with_backend(
 
 cleanup:
 #if defined(_WIN32)
+#if defined(CAH_HAVE_IOCP_WSAPOLL)
+  if (l->iocp_handle) {
+    CloseHandle(l->iocp_handle);
+  }
+#endif
   if (l->wakeup_event) {
     CloseHandle(l->wakeup_event);
   }
 #elif !defined(__MSDOS__) && !defined(__DOS__) && !defined(DOS)
+#if defined(CAH_HAVE_EPOLL)
+  if (l->epoll_fd >= 0) {
+    close(l->epoll_fd);
+  }
+#endif
+#if defined(CAH_HAVE_KQUEUE)
+  if (l->kq_fd >= 0) {
+    close(l->kq_fd);
+  }
+#endif
   if (l->wakeup_pipe[0] >= 0) {
     close(l->wakeup_pipe[0]);
     close(l->wakeup_pipe[1]);

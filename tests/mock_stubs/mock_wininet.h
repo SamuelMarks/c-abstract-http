@@ -448,6 +448,10 @@ static BOOL HttpSendRequestW(HINTERNET hRequest, const wchar_t *lpszHeaders,
       SetLastError(12002);
       return 0;
     }
+    if (g_mock_wininet_send_request_fail == 4) {
+      SetLastError(ERROR_IO_PENDING);
+      return 0;
+    }
     ar.dwResult = g_mock_wininet_send_request_fail ? 0 : 1;
     ar.dwError = g_mock_wininet_send_request_fail ? 12002 : 0;
     s_mock_wininet_status_cb(hRequest, 0, 0x99999999U, NULL, 0);

@@ -94,6 +94,9 @@ struct ws_stream_ctx {
   struct HttpRawTlsHooks tls_hooks; /**< Active or custom TLS hook table */
   void *tls_session;                /**< Active TLS session for `wss://` */
   int tls_want;                     /**< Pending TLS I/O interest (0/1=R/2=W) */
+#if defined(_WIN32)
+  int wsa_started; /**< Non-zero when `WSAStartup` ref is owned by stream */
+#endif
 };
 
 /**

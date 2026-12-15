@@ -149,6 +149,13 @@ static int math_msh3_strcasecmp(const char *a, const char *b) {
 /* Initialize the global MsH3 state. */
 NO_DISCARD c_abstract_http_error_t http_msh3_global_init(void) {
   c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t u_rc = C_ABSTRACT_HTTP_SUCCESS;
+  int created_mutex = 0;
+  int locked = 0;
+#if defined(_WIN32)
+  int wsa_started = 0;
+#endif
+
   if (!g_msh3_mutex) {
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
     if (g_mock_msh3_mutex_init_fail) {
@@ -159,48 +166,75 @@ NO_DISCARD c_abstract_http_error_t http_msh3_global_init(void) {
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       return rc;
     }
+    created_mutex = 1;
   }
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   if (g_mock_msh3_global_lock_fail) {
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup;
   }
 #endif
   rc = abstract_http_mutex_lock(g_msh3_mutex);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
+    goto cleanup;
   }
-  if (g_msh3_init_count++ == 0) {
+  locked = 1;
+  if (g_msh3_init_count == 0) {
 #if defined(_WIN32)
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
-      g_msh3_init_count--;
       rc = C_ABSTRACT_HTTP_ERR_SYSCALL;
-    } else {
-      g_msh3_api = MsH3ApiOpen();
-      if (!g_msh3_api) {
-        WSACleanup();
-        g_msh3_init_count--;
-        rc = C_ABSTRACT_HTTP_ERR_NOMEM;
-      }
+      goto cleanup;
     }
-#else
+    wsa_started = 1;
+#endif
     g_msh3_api = MsH3ApiOpen();
     if (!g_msh3_api) {
-      g_msh3_init_count--;
       rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
     }
-#endif
   }
-  {
-    c_abstract_http_error_t u_rc = abstract_http_mutex_unlock(g_msh3_mutex);
-    if (u_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return rc;
+  g_msh3_init_count++;
+  locked = 0;
+  rc = abstract_http_mutex_unlock(g_msh3_mutex);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    if (--g_msh3_init_count == 0) {
+      MsH3ApiClose(g_msh3_api);
+      g_msh3_api = NULL;
+#if defined(_WIN32)
+      if (wsa_started) {
+        WSACleanup();
+        wsa_started = 0;
       }
-      return u_rc;
+#endif
+    }
+    goto cleanup;
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  if (locked) {
+    u_rc = abstract_http_mutex_unlock(g_msh3_mutex);
+    if (u_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto msh3_init_cleanup_wsa;
     }
   }
-  return rc;
+msh3_init_cleanup_wsa:;
+#if defined(_WIN32)
+  if (wsa_started) {
+    WSACleanup();
+  }
+#endif
+  if (created_mutex && g_msh3_init_count == 0 && g_msh3_mutex) {
+    struct AbstractHttpMutex *m = g_msh3_mutex;
+    c_abstract_http_error_t f_rc;
+    g_msh3_mutex = NULL;
+    f_rc = abstract_http_mutex_free(m);
+    if (f_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      return f_rc;
+    }
+  }
+  return (rc != C_ABSTRACT_HTTP_SUCCESS) ? rc : u_rc;
 }
 
 /* Clean up global MsH3 state. */
@@ -1821,9 +1855,15 @@ NO_DISCARD c_abstract_http_error_t http_msh3_send_multi(
   c_abstract_http_error_t drain_rc;
 
   cah_cppcheck_mut_ptr((void *)ctx);
-  if (!ctx || !multi || !futures) {
+  if (!ctx || !multi || !futures || (multi->count > 0 && !multi->requests)) {
     LOG_DEBUG("http_msh3_send_multi: Error EINVAL");
     return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  for (i = 0; i < multi->count; ++i) {
+    if (!futures[i]) {
+      LOG_DEBUG("http_msh3_send_multi: Error EINVAL (null future)");
+      return C_ABSTRACT_HTTP_ERR_INVAL;
+    }
   }
 
   if (multi->count == 0) {

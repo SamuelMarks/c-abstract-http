@@ -218,6 +218,8 @@ wide_to_ascii(const wchar_t *ws, char *s, size_t buf_cap, size_t *out_len) {
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
+struct WinHttpAsyncSlot;
+
 /** @brief Internal struct HttpTransportContext */
 struct HttpTransportContext {
   /** @brief hSession handle */
@@ -228,6 +230,8 @@ struct HttpTransportContext {
   int disable_redirects;
   /** @brief Cookie jar */
   struct HttpCookieJar *cookie_jar;
+  /** @brief Linked list of in-flight async slots */
+  struct WinHttpAsyncSlot *active_slots;
   /** @brief HTTP config copy */
   struct HttpConfig config;
   /** @brief Optional in-memory CryptoAPI `HCERTSTORE` of custom CA roots */
@@ -748,8 +752,8 @@ http_winhttp_context_init(struct HttpTransportContext **ctx) {
     return C_ABSTRACT_HTTP_ERR_IO;
   }
 
-  *ctx = (struct HttpTransportContext *)malloc(
-      sizeof(struct HttpTransportContext));
+  *ctx = (struct HttpTransportContext *)calloc(
+      1, sizeof(struct HttpTransportContext));
   if (!*ctx) {
     LOG_DEBUG("http_winhttp_context_init: Error ENOMEM");
     WinHttpCloseHandle(hSession);
@@ -773,18 +777,35 @@ http_winhttp_context_init(struct HttpTransportContext **ctx) {
   (*ctx)->ca_store = NULL;
   (*ctx)->client_store = NULL;
   (*ctx)->client_cert_ctx = NULL;
+  (*ctx)->active_slots = NULL;
 
   LOG_DEBUG("http_winhttp_context_init: Success");
   return C_ABSTRACT_HTTP_SUCCESS;
 }
+
+/**
+ * @brief Abort and release any in-flight async slots attached to @p ctx.
+ * @param ctx WinHTTP transport context.
+ * @param abort_err Error code assigned to aborted futures.
+ * @return C_ABSTRACT_HTTP_SUCCESS or wakeup error enum.
+ */
+NO_DISCARD static c_abstract_http_error_t
+winhttp_abort_active_slots(struct HttpTransportContext *ctx,
+                           c_abstract_http_error_t abort_err);
 
 /* Free the WinHTTP transport context and release associated resources. */
 NO_DISCARD c_abstract_http_error_t
 http_winhttp_context_free(struct HttpTransportContext *ctx) {
   LOG_DEBUG("http_winhttp_context_free: Entering");
   if (ctx) {
+    c_abstract_http_error_t arc;
     c_abstract_http_error_t rch;
     c_abstract_http_error_t trc = C_ABSTRACT_HTTP_SUCCESS;
+    arc = winhttp_abort_active_slots(ctx, C_ABSTRACT_HTTP_ERR_CANCELED);
+    if (arc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto close_winhttp_session;
+    }
+  close_winhttp_session:;
     if (ctx->hSession) {
       WinHttpCloseHandle(ctx->hSession);
       ctx->hSession = NULL;
@@ -800,6 +821,9 @@ http_winhttp_context_free(struct HttpTransportContext *ctx) {
     }
   finish_winhttp_free:;
     free(ctx);
+    if (arc != C_ABSTRACT_HTTP_SUCCESS) {
+      return arc;
+    }
     if (rch != C_ABSTRACT_HTTP_SUCCESS) {
       return rch;
     }
@@ -920,18 +944,19 @@ NO_DISCARD c_abstract_http_error_t http_winhttp_config_apply(
     } else if (config->proxy_username) {
       size_t ucap = strlen(config->proxy_username) + 1;
       wchar_t *wUser = (wchar_t *)malloc(ucap * sizeof(wchar_t));
-      if (wUser) {
-        size_t wUserLen = 0;
-        c_abstract_http_error_t rc =
-            ascii_to_wide(config->proxy_username, wUser, ucap, &wUserLen);
-        if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-          free(wUser);
-          return rc;
-        }
-        WinHttpSetOption(ctx->hSession, WINHTTP_OPTION_PROXY_USERNAME, wUser,
-                         (DWORD)wUserLen);
-        free(wUser);
+      size_t wUserLen = 0;
+      c_abstract_http_error_t rc;
+      if (!wUser) {
+        return C_ABSTRACT_HTTP_ERR_NOMEM;
       }
+      rc = ascii_to_wide(config->proxy_username, wUser, ucap, &wUserLen);
+      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+        free(wUser);
+        return rc;
+      }
+      WinHttpSetOption(ctx->hSession, WINHTTP_OPTION_PROXY_USERNAME, wUser,
+                       (DWORD)wUserLen);
+      free(wUser);
     }
   } else {
     WINHTTP_PROXY_INFO proxyInfo;
@@ -1450,24 +1475,72 @@ free_winhttp_bufs:;
 /** @brief Per-request state machine driven by `WINHTTP_STATUS_CALLBACK` */
 struct WinHttpAsyncSlot {
   struct HttpTransportContext *ctx; /**< Transport context */
-  struct ModalityEventLoop *loop;   /**< Optional event loop to wake */
-  const struct HttpRequest *req;    /**< Originating HTTP request */
-  struct HttpFuture *future;        /**< Output future */
-  HINTERNET hAsyncSession;          /**< Per-slot async WinHTTP session */
-  HINTERNET hConnect;               /**< Connection handle */
-  HINTERNET hRequest;               /**< Request handle */
-  wchar_t *wHeaders;                /**< Wide request headers */
-  char read_buf[8192];              /**< Async chunk read buffer */
-  char *body;                       /**< Accumulated response body */
-  size_t body_len;                  /**< Accumulated body length */
-  DWORD status_code;                /**< HTTP status code */
-  int is_https;                     /**< Non-zero for HTTPS targets */
-  volatile int finished;            /**< Non-zero once terminal callback ran */
+  struct WinHttpAsyncSlot *next;  /**< Next active slot in ctx->active_slots */
+  struct ModalityEventLoop *loop; /**< Optional event loop to wake */
+  const struct HttpRequest *req;  /**< Originating HTTP request */
+  struct HttpFuture *future;      /**< Output future */
+  HINTERNET hAsyncSession;        /**< Per-slot async WinHTTP session */
+  HINTERNET hConnect;             /**< Connection handle */
+  HINTERNET hRequest;             /**< Request handle */
+  wchar_t *wHeaders;              /**< Wide request headers */
+  char read_buf[8192];            /**< Async chunk read buffer */
+  char *body;                     /**< Accumulated response body */
+  size_t body_len;                /**< Accumulated body length */
+  DWORD status_code;              /**< HTTP status code */
+  int is_https;                   /**< Non-zero for HTTPS targets */
+  int refcount;                   /**< Reference count guarding free */
+  volatile int finished;          /**< Non-zero once terminal callback ran */
 };
 
 /**
+ * @brief Unlink @p slot from `slot->ctx->active_slots`.
+ * @param slot Slot to unlink.
+ */
+static void winhttp_unlink_slot(struct WinHttpAsyncSlot *slot) {
+  struct WinHttpAsyncSlot **pp = &slot->ctx->active_slots;
+  while (*pp) {
+    if (*pp == slot) {
+      *pp = slot->next;
+      slot->next = NULL;
+      break;
+    }
+    pp = &(*pp)->next;
+  }
+}
+
+/**
+ * @brief Decrement reference count on @p slot and free when it reaches zero.
+ * @param slot Non-NULL async slot.
+ */
+static void winhttp_slot_release(struct WinHttpAsyncSlot *slot) {
+#if defined(_WIN32) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
+  if (InterlockedDecrement((LONG *)&slot->refcount) == 0) {
+    free(slot);
+  }
+#else
+  slot->refcount--;
+  if (slot->refcount <= 0) {
+    free(slot);
+  }
+#endif
+}
+
+/**
+ * @brief Release a reference on @p slot and forward @p status.
+ * @param slot Non-NULL async slot.
+ * @param status Status enum to return.
+ * @return @p status unchanged.
+ */
+NO_DISCARD static c_abstract_http_error_t
+winhttp_slot_release_with_rc(struct WinHttpAsyncSlot *slot,
+                             c_abstract_http_error_t status) {
+  winhttp_slot_release(slot);
+  return status;
+}
+
+/**
  * @brief Finalize an asynchronous WinHTTP slot, populate future, and wake loop.
- * @param slot Active async slot (freed once settled).
+ * @param slot Active async slot (released once settled).
  * @param err Terminal error code (`C_ABSTRACT_HTTP_SUCCESS` on completion).
  * @return C_ABSTRACT_HTTP_SUCCESS or wakeup/init error code.
  */
@@ -1481,6 +1554,7 @@ winhttp_async_complete(struct WinHttpAsyncSlot *slot,
     return C_ABSTRACT_HTTP_SUCCESS;
   }
   slot->finished = 1;
+  winhttp_unlink_slot(slot);
 
   if (final_rc == C_ABSTRACT_HTTP_SUCCESS) {
     res = (struct HttpResponse *)calloc(1, sizeof(*res));
@@ -1509,11 +1583,11 @@ winhttp_async_complete(struct WinHttpAsyncSlot *slot,
         if (slot->loop) {
           c_abstract_http_error_t wrc = http_loop_wakeup(slot->loop);
           if (wrc != C_ABSTRACT_HTTP_SUCCESS) {
-            free(slot);
+            winhttp_slot_release(slot);
             return wrc;
           }
         }
-        free(slot);
+        winhttp_slot_release(slot);
         return irc;
       }
       res->status_code = (int)slot->status_code;
@@ -1548,12 +1622,32 @@ winhttp_async_complete(struct WinHttpAsyncSlot *slot,
   if (slot->loop) {
     c_abstract_http_error_t wrc = http_loop_wakeup(slot->loop);
     if (wrc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(slot);
+      winhttp_slot_release(slot);
       return wrc;
     }
   }
-  free(slot);
+  winhttp_slot_release(slot);
   return final_rc;
+}
+
+NO_DISCARD static c_abstract_http_error_t
+winhttp_abort_active_slots(struct HttpTransportContext *ctx,
+                           c_abstract_http_error_t abort_err) {
+  c_abstract_http_error_t first_err = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t arc = C_ABSTRACT_HTTP_SUCCESS;
+  while (ctx->active_slots) {
+    struct WinHttpAsyncSlot *s = ctx->active_slots;
+    arc = winhttp_async_complete(s, abort_err);
+    if (arc != C_ABSTRACT_HTTP_SUCCESS && arc != abort_err) {
+      if (first_err == C_ABSTRACT_HTTP_SUCCESS) {
+        first_err = arc;
+      }
+      goto next_winhttp_abort;
+    }
+  next_winhttp_abort:;
+    arc = C_ABSTRACT_HTTP_SUCCESS;
+  }
+  return (first_err != C_ABSTRACT_HTTP_SUCCESS) ? first_err : arc;
 }
 
 /**
@@ -1744,6 +1838,7 @@ NO_DISCARD static c_abstract_http_error_t winhttp_submit_async_slot(
   slot->loop = loop;
   slot->req = req;
   slot->future = future;
+  slot->refcount = 1;
 
   slot->hAsyncSession = WinHttpOpen(
       L"c_abstract_http/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -1867,6 +1962,9 @@ NO_DISCARD static c_abstract_http_error_t winhttp_submit_async_slot(
     goto cleanup;
   }
 
+  slot->next = ctx->active_slots;
+  ctx->active_slots = slot;
+  slot->refcount = 2;
   if (!WinHttpSendRequest(
           slot->hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
           (!req->read_chunk && req->body) ? req->body : WINHTTP_NO_REQUEST_DATA,
@@ -1874,8 +1972,10 @@ NO_DISCARD static c_abstract_http_error_t winhttp_submit_async_slot(
           req->read_chunk ? (DWORD)req->expected_body_len
                           : (DWORD)req->body_len,
           (DWORD_PTR)slot)) {
-    return winhttp_async_complete(slot, C_ABSTRACT_HTTP_ERR_IO);
+    return winhttp_slot_release_with_rc(
+        slot, winhttp_async_complete(slot, C_ABSTRACT_HTTP_ERR_IO));
   }
+  winhttp_slot_release(slot);
   return C_ABSTRACT_HTTP_SUCCESS;
 
 cleanup:
@@ -1907,10 +2007,17 @@ NO_DISCARD c_abstract_http_error_t http_winhttp_send_multi(
     struct HttpTransportContext *ctx, struct ModalityEventLoop *loop,
     const struct HttpMultiRequest *multi, struct HttpFuture **futures) {
   size_t i;
+  size_t j;
   LOG_DEBUG("http_winhttp_send_multi: Entering");
-  if (!ctx || !multi || !futures) {
+  if (!ctx || !multi || !futures || (multi->count > 0 && !multi->requests)) {
     LOG_DEBUG("http_winhttp_send_multi: Error EINVAL");
     return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  for (i = 0; i < multi->count; ++i) {
+    if (!futures[i]) {
+      LOG_DEBUG("http_winhttp_send_multi: Error EINVAL (null future)");
+      return C_ABSTRACT_HTTP_ERR_INVAL;
+    }
   }
   if (multi->count == 0) {
     if (loop) {
@@ -1923,6 +2030,16 @@ NO_DISCARD c_abstract_http_error_t http_winhttp_send_multi(
     c_abstract_http_error_t rc =
         winhttp_submit_async_slot(ctx, loop, multi->requests[i], futures[i]);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      c_abstract_http_error_t arc;
+      for (j = i + 1; j < multi->count; ++j) {
+        futures[j]->response = NULL;
+        futures[j]->error_code = (int)rc;
+        futures[j]->is_ready = 1;
+      }
+      arc = winhttp_abort_active_slots(ctx, rc);
+      if (arc != C_ABSTRACT_HTTP_SUCCESS) {
+        return arc;
+      }
       return rc;
     }
   }
@@ -1980,6 +2097,18 @@ c_abstract_http_test_winhttp_slot_guard(int mode) {
       return wide_to_ascii(L"a", cbuf, 8, NULL);
     }
     return method_to_wide(HTTP_GET, NULL);
+  }
+  {
+    struct HttpTransportContext dctx;
+    struct WinHttpAsyncSlot s1;
+    memset(&dctx, 0, sizeof(dctx));
+    memset(&s1, 0, sizeof(s1));
+    memset(&dummy, 0, sizeof(dummy));
+    dctx.active_slots = &s1;
+    s1.ctx = &dctx;
+    s1.next = &dummy;
+    dummy.ctx = &dctx;
+    winhttp_unlink_slot(&dummy);
   }
   memset(&dummy, 0, sizeof(dummy));
   dummy.finished = 1;

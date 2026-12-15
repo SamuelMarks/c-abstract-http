@@ -1682,6 +1682,82 @@ TEST test_winhttp_protocol_user_agent_and_async_callback(void) {
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_future_free(&f1));
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_future_free(&f2));
 
+      /* proxy_username without password OOM + send_multi NULL future + active
+       * slots abort on mid-batch failure & context_free */
+      {
+        struct HttpConfig pcfg;
+        struct HttpTransportContext *c3 = NULL;
+        struct HttpMultiRequest m3;
+        struct HttpRequest r_bad;
+        struct HttpFuture f3;
+        struct HttpFuture *futs3[3];
+        struct HttpFuture *null_futs[2];
+
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_init(&pcfg));
+        pcfg.proxy_url = (char *)"http://127.0.0.1:8080";
+        pcfg.proxy_username = (char *)"user_only";
+        pcfg.proxy_password = NULL;
+        g_mock_alloc_fail = 1;
+        g_mock_alloc_count = 1;
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM,
+                  http_winhttp_config_apply(ctx, &pcfg));
+        g_mock_alloc_fail = 0;
+        g_mock_alloc_count = 0;
+        pcfg.proxy_url = NULL;
+        pcfg.proxy_username = NULL;
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_free(&pcfg));
+
+        null_futs[0] = &f1;
+        null_futs[1] = NULL;
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+                  http_winhttp_send_multi(ctx, loop, &multi, null_futs));
+
+        memset(&r_bad, 0, sizeof(r_bad));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_init(&m3));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&m3, &r1));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&m3, &r_bad));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&m3, &r2));
+        futs3[0] = &f1;
+        futs3[1] = &f2;
+        futs3[2] = &f3;
+
+        memset(&f1, 0, sizeof(f1));
+        memset(&f2, 0, sizeof(f2));
+        memset(&f3, 0, sizeof(f3));
+        up_st.call_count = 0;
+        g_mock_winhttp_send_request_fail = 3;
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+                  http_winhttp_send_multi(ctx, loop, &m3, futs3));
+        ASSERT_EQ(1, f1.is_ready);
+        ASSERT_EQ(1, f2.is_ready);
+        ASSERT_EQ(1, f3.is_ready);
+
+        memset(&f1, 0, sizeof(f1));
+        memset(&f2, 0, sizeof(f2));
+        memset(&f3, 0, sizeof(f3));
+        up_st.call_count = 0;
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  c_abstract_http_test_set_loop_op_fail(3, 0));
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+                  http_winhttp_send_multi(ctx, loop, &m3, futs3));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  c_abstract_http_test_set_loop_op_fail(0, 0));
+
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_winhttp_context_init(&c3));
+        memset(&f1, 0, sizeof(f1));
+        memset(&f2, 0, sizeof(f2));
+        up_st.call_count = 0;
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  http_winhttp_send_multi(c3, loop, &multi, futs));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  c_abstract_http_test_set_loop_op_fail(3, 0));
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_winhttp_context_free(c3));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  c_abstract_http_test_set_loop_op_fail(0, 0));
+        g_mock_winhttp_send_request_fail = 0;
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&m3));
+      }
+
       memset(&f1, 0, sizeof(f1));
       memset(&f2, 0, sizeof(f2));
       up_st.call_count = 0;

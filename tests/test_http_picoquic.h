@@ -941,6 +941,17 @@ TEST test_picoquic_tls_redirects_and_streaming_clen(void) {
   req.url = (char *)"https://example.com/redir-loop";
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_LOOP, http_picoquic_send(ctx, &req, &res));
 
+  {
+    struct HttpMultiRequest mm;
+    struct HttpFuture *nfuts[1];
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_init(&mm));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&mm, &req));
+    nfuts[0] = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              http_picoquic_send_multi(ctx, NULL, &mm, nfuts));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&mm));
+  }
+
   req.url = NULL;
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_free(&cfg));

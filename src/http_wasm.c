@@ -367,12 +367,18 @@ wasm_fetch_exec(const emscripten_fetch_attr_t *attr, const char *url,
 #endif
 }
 
+struct wasm_multi_batch;
+
 /** @brief Internal struct HttpTransportContext */
 struct HttpTransportContext {
   /** @brief Configuration settings */
   struct HttpConfig config;
   /** @brief Non-zero when user_agent was explicitly customized */
   int has_custom_ua;
+#if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
+  /** @brief Linked list of in-flight async batches */
+  struct wasm_multi_batch *active_batches;
+#endif
 };
 
 /** @brief Reference count of global wasm transport initializations */
@@ -435,18 +441,45 @@ http_wasm_context_init(struct HttpTransportContext **ctx) {
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
+#if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
+/**
+ * @brief Cancel and release any in-flight Emscripten async batches on context
+ * teardown.
+ * @param ctx Transport context being freed.
+ * @return C_ABSTRACT_HTTP_SUCCESS or first close/wakeup error.
+ */
+NO_DISCARD static c_abstract_http_error_t
+wasm_abort_active_batches(struct HttpTransportContext *ctx);
+#endif
+
 /* Free a wasm transport context. */
 NO_DISCARD c_abstract_http_error_t
 http_wasm_context_free(struct HttpTransportContext *ctx) {
   LOG_DEBUG("http_wasm_context_free: Entering");
   if (ctx) {
     c_abstract_http_error_t free_rc;
+#if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
+    c_abstract_http_error_t batch_rc = wasm_abort_active_batches(ctx);
+    if (batch_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto wasm_free_ctx_config;
+    }
+  wasm_free_ctx_config:;
+#endif
     free_rc = http_config_free(&ctx->config);
     if (free_rc != C_ABSTRACT_HTTP_SUCCESS) {
       free(ctx);
+#if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
+      return (batch_rc != C_ABSTRACT_HTTP_SUCCESS) ? batch_rc : free_rc;
+#else
       return free_rc;
+#endif
     }
     free(ctx);
+#if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
+    if (batch_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      return batch_rc;
+    }
+#endif
   }
   LOG_DEBUG("http_wasm_context_free: Exiting");
   return C_ABSTRACT_HTTP_SUCCESS;
@@ -996,6 +1029,14 @@ http_wasm_send(struct HttpTransportContext *ctx, const struct HttpRequest *req,
 struct wasm_multi_batch {
   /** @brief Owning transport context */
   const struct HttpTransportContext *ctx;
+#if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
+  /** @brief Mutable owning transport context for active_batches unlinking */
+  struct HttpTransportContext *mut_ctx;
+  /** @brief Total slot count */
+  size_t count;
+  /** @brief Next active batch in transport context */
+  struct wasm_multi_batch *next;
+#endif
   /** @brief Optional event loop to notify upon batch completion */
   struct ModalityEventLoop *loop;
   /** @brief Owned per-request slot array */
@@ -1024,6 +1065,12 @@ struct wasm_multi_slot {
   char *cookie_hdr;
   /** @brief Allocated upload body buffer */
   char *body_buffer;
+#if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
+  /** @brief Active Emscripten fetch handle while in-flight */
+  emscripten_fetch_t *fetch;
+#endif
+  /** @brief Non-zero once slot has been settled */
+  int settled;
   /** @brief Number of progress notifications received */
   size_t progress_events;
   /** @brief Byte offset already delivered to `req->on_chunk` via `onprogress`
@@ -1033,6 +1080,28 @@ struct wasm_multi_slot {
    */
   c_abstract_http_error_t chunk_abort_err;
 };
+
+#if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
+/**
+ * @brief Unlink a completed async batch from its owning transport context.
+ * @param batch Batch to unlink.
+ */
+static void wasm_unlink_batch(struct wasm_multi_batch *batch) {
+  struct wasm_multi_batch **pp;
+  if (!batch || !batch->mut_ctx) {
+    return;
+  }
+  pp = &batch->mut_ctx->active_batches;
+  while (*pp) {
+    if (*pp == batch) {
+      *pp = batch->next;
+      batch->next = NULL;
+      break;
+    }
+    pp = &(*pp)->next;
+  }
+}
+#endif
 
 /**
  * @brief Settle future, decrement batch counter, close fetch, and free batch
@@ -1050,6 +1119,17 @@ wasm_settle_async_slot(struct wasm_multi_slot *slot, emscripten_fetch_t *fetch,
   struct wasm_multi_batch *batch = slot->batch;
   c_abstract_http_error_t out_rc = slot_rc;
   c_abstract_http_error_t ret_rc = slot_rc;
+
+  if (slot->settled) {
+    return C_ABSTRACT_HTTP_SUCCESS;
+  }
+  slot->settled = 1;
+#if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
+  if (!fetch) {
+    fetch = slot->fetch;
+  }
+  slot->fetch = NULL;
+#endif
 
   free((void *)slot->headers);
   slot->headers = NULL;
@@ -1101,11 +1181,48 @@ cleanup_slot_res:;
   }
 maybe_free_wasm_batch:;
   if (batch->remaining == 0 && !batch->submitting) {
+#if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
+    wasm_unlink_batch(batch);
+#endif
     free(batch->slots);
     free(batch);
   }
   return ret_rc;
 }
+
+#if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
+NO_DISCARD static c_abstract_http_error_t
+wasm_abort_active_batches(struct HttpTransportContext *ctx) {
+  c_abstract_http_error_t first_err = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t s_rc = C_ABSTRACT_HTTP_SUCCESS;
+  while (ctx->active_batches) {
+    struct wasm_multi_batch *b = ctx->active_batches;
+    size_t i;
+    size_t count = b->count;
+    ctx->active_batches = b->next;
+    b->next = NULL;
+    b->mut_ctx = NULL;
+    b->submitting = 1;
+    for (i = 0; i < count; ++i) {
+      if (!b->slots[i].settled) {
+        s_rc = wasm_settle_async_slot(&b->slots[i], NULL, NULL,
+                                      C_ABSTRACT_HTTP_ERR_CANCELED);
+        if (s_rc != C_ABSTRACT_HTTP_SUCCESS) {
+          if (first_err == C_ABSTRACT_HTTP_SUCCESS) {
+            first_err = s_rc;
+          }
+          goto next_wasm_abort_slot;
+        }
+      }
+    next_wasm_abort_slot:;
+    }
+    free(b->slots);
+    free(b);
+    s_rc = C_ABSTRACT_HTTP_SUCCESS;
+  }
+  return (first_err != C_ABSTRACT_HTTP_SUCCESS) ? first_err : s_rc;
+}
+#endif
 
 /**
  * @brief Complete an asynchronous Emscripten fetch slot
@@ -1242,6 +1359,12 @@ NO_DISCARD c_abstract_http_error_t http_wasm_send_multi(
   }
 
   batch->ctx = ctx;
+#if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
+  batch->mut_ctx = ctx;
+  batch->count = multi->count;
+  batch->next = ctx->active_batches;
+  ctx->active_batches = batch;
+#endif
   batch->loop = loop;
   batch->slots = slots;
   batch->remaining = multi->count;
@@ -1262,6 +1385,10 @@ NO_DISCARD c_abstract_http_error_t http_wasm_send_multi(
       slot_err = C_ABSTRACT_HTTP_ERR_INVAL;
       goto settle_failed_slot;
     }
+
+    slots[i].future->is_ready = 0;
+    slots[i].future->error_code = 0;
+    slots[i].future->response = NULL;
 
     rc = wasm_prepare_request(ctx, slots[i].req, 0, &attr, &slots[i].headers,
                               &slots[i].cookie_hdr, &slots[i].body_buffer);
@@ -1290,6 +1417,9 @@ NO_DISCARD c_abstract_http_error_t http_wasm_send_multi(
       }
     }
 #else
+    if (!slots[i].settled) {
+      slots[i].fetch = async_handle;
+    }
     if (!async_handle) {
       LOG_DEBUG("http_wasm_send_multi: async_handle settled synchronously");
     }
@@ -1306,6 +1436,9 @@ NO_DISCARD c_abstract_http_error_t http_wasm_send_multi(
   rc = C_ABSTRACT_HTTP_SUCCESS;
   batch->submitting = 0;
   if (batch->remaining == 0) {
+#if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
+    wasm_unlink_batch(batch);
+#endif
     free(batch->slots);
     free(batch);
   }
@@ -1377,6 +1510,15 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_wasm_helpers(void) {
   }
   if (g_mock_wasm_op_fail == 13) {
     return wasm_fetch_exec(NULL, NULL, NULL);
+  }
+  if (g_mock_wasm_op_fail == 14 && g_mock_wasm_fetch_fail) {
+    struct wasm_multi_batch s_mb;
+    struct wasm_multi_slot s_ms;
+    memset(&s_mb, 0, sizeof(s_mb));
+    memset(&s_ms, 0, sizeof(s_ms));
+    s_ms.batch = &s_mb;
+    s_ms.settled = 1;
+    return wasm_settle_async_slot(&s_ms, NULL, NULL, C_ABSTRACT_HTTP_ERR_IO);
   }
   if (g_mock_wasm_op_fail == 14) {
     emscripten_fetch_t *ef =

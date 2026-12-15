@@ -1045,6 +1045,9 @@ TEST test_wasm_async_timeouts_ua_and_limits(void) {
           g_mock_alloc_count = 0;
         }
         ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_test_wasm_helpers());
+        g_mock_wasm_fetch_fail = 1;
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_test_wasm_helpers());
+        g_mock_wasm_fetch_fail = 0;
         ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
                   c_abstract_http_test_set_wasm_op_fail(0, 0));
 

@@ -1037,6 +1037,9 @@ cah_ossl_tls_handshake(void *session, int *out_want) {
       spki_len = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(peer), &spki_der);
       X509_free(peer);
       if (spki_len <= 0 || !spki_der) {
+        if (spki_der) {
+          OPENSSL_free(spki_der);
+        }
         return C_ABSTRACT_HTTP_ERR_ACCES;
       }
       prc = c_abstract_http_verify_spki_pin_sha256(spki_der, (size_t)spki_len,
@@ -1761,6 +1764,7 @@ typedef OSStatus (*CahStReadFn)(const void *conn, void *data, size_t *data_len);
 typedef OSStatus (*CahStWriteFn)(const void *conn, const void *data,
                                  size_t *data_len);
 
+/** @cond INTERNAL */
 extern CahStSSLContextRef
 SSLCreateContext(CFAllocatorRef alloc, int protocolSide, int connectionType);
 extern OSStatus SSLSetIOFuncs(CahStSSLContextRef ctx, CahStReadFn readFunc,
@@ -1802,6 +1806,7 @@ extern const CFStringRef kSecAttrKeyClass;
 extern const CFStringRef kSecAttrKeyClassPrivate;
 extern const CFStringRef kSecImportExportPassphrase;
 extern const CFStringRef kSecImportItemIdentity;
+/** @endcond */
 
 /** @brief Apple SecureTransport concrete TLS session state */
 struct cah_st_tls_session {
@@ -1923,6 +1928,9 @@ cah_st_append_ca(CFMutableArrayRef arr, const unsigned char *raw,
   }
   cf_d = CFDataCreate(kCFAllocatorDefault, der, (CFIndex)der_len);
   free(der);
+  if (!cf_d) {
+    return C_ABSTRACT_HTTP_ERR_NOMEM;
+  }
   cert = SecCertificateCreateWithData(kCFAllocatorDefault, cf_d);
   CFRelease(cf_d);
   if (!cert) {
@@ -1969,6 +1977,16 @@ cah_st_load_mtls(CahStSSLContextRef ssl, const char *cert_path,
         kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks,
         &kCFTypeDictionaryValueCallBacks);
     CFArrayRef items = NULL;
+    if (!pfx_d || !popts) {
+      if (popts) {
+        CFRelease(popts);
+      }
+      if (pfx_d) {
+        CFRelease(pfx_d);
+      }
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
+    }
     CFDictionarySetValue(popts, kSecImportExportPassphrase, CFSTR(""));
     if (SecPKCS12Import(pfx_d, popts, &items) == 0 && items) {
       if (CFArrayGetCount(items) > 0) {
@@ -1979,6 +1997,8 @@ cah_st_load_mtls(CahStSSLContextRef ssl, const char *cert_path,
           CFRetain(ident);
         }
       }
+    }
+    if (items) {
       CFRelease(items);
     }
     CFRelease(popts);
@@ -1988,11 +2008,11 @@ cah_st_load_mtls(CahStSSLContextRef ssl, const char *cert_path,
   if (!ident) {
     const unsigned char *ukey = NULL;
     size_t ukey_len = 0;
-    CFDataRef cd;
-    CFDataRef kd;
-    CahStCertRef cref;
-    CFMutableDictionaryRef kattrs;
-    CahStKeyRef kref;
+    CFDataRef cd = NULL;
+    CFDataRef kd = NULL;
+    CahStCertRef cref = NULL;
+    CFMutableDictionaryRef kattrs = NULL;
+    CahStKeyRef kref = NULL;
 
     rc = c_abstract_http_pem_or_der_decode(cbuf, clen, &cder, &cder_len);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
@@ -2008,6 +2028,16 @@ cah_st_load_mtls(CahStSSLContextRef ssl, const char *cert_path,
     }
     cd = CFDataCreate(kCFAllocatorDefault, cder, (CFIndex)cder_len);
     kd = CFDataCreate(kCFAllocatorDefault, ukey, (CFIndex)ukey_len);
+    if (!cd || !kd) {
+      if (cd) {
+        CFRelease(cd);
+      }
+      if (kd) {
+        CFRelease(kd);
+      }
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
+    }
     cref = SecCertificateCreateWithData(kCFAllocatorDefault, cd);
     CFRelease(cd);
     if (!cref) {
@@ -2018,6 +2048,12 @@ cah_st_load_mtls(CahStSSLContextRef ssl, const char *cert_path,
     kattrs = CFDictionaryCreateMutable(kCFAllocatorDefault, 2,
                                        &kCFTypeDictionaryKeyCallBacks,
                                        &kCFTypeDictionaryValueCallBacks);
+    if (!kattrs) {
+      CFRelease(kd);
+      CFRelease(cref);
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
+    }
     CFDictionarySetValue(kattrs, kSecAttrKeyType, kSecAttrKeyTypeRSA);
     CFDictionarySetValue(kattrs, kSecAttrKeyClass, kSecAttrKeyClassPrivate);
     kref = SecKeyCreateWithData(kd, kattrs, NULL);
@@ -2046,6 +2082,11 @@ cah_st_load_mtls(CahStSSLContextRef ssl, const char *cert_path,
     CFMutableArrayRef carr =
         CFArrayCreateMutable(kCFAllocatorDefault, 1, &kCFTypeArrayCallBacks);
     OSStatus st;
+    if (!carr) {
+      CFRelease(ident);
+      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
+      goto cleanup;
+    }
     CFArrayAppendValue(carr, ident);
     CFRelease(ident);
     st = SSLSetCertificate(ssl, carr);
@@ -2139,6 +2180,9 @@ cah_st_open(void *provider_data, int sock_fd, const char *host,
     if (config->ca_path || (config->ca_buffer && config->ca_buffer_len > 0U)) {
       s->anchors =
           CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+      if (!s->anchors) {
+        return cah_st_close_with_err(s, C_ABSTRACT_HTTP_ERR_NOMEM);
+      }
       if (config->ca_path) {
         unsigned char *fbuf = NULL;
         size_t flen = 0;

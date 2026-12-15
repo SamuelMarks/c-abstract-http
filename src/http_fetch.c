@@ -768,6 +768,7 @@ fetch_open_stream(struct HttpTransportContext *ctx,
   struct fetch_env_pair pre_env[7];
   struct fetch_env_pair post_env[7];
   int env_dirty = 0;
+  int res_inited = 0;
   size_t fi = 0;
   size_t hi = 0;
   c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
@@ -1046,6 +1047,7 @@ fetch_open_stream(struct HttpTransportContext *ctx,
               (int)rc);
     goto cleanup;
   }
+  res_inited = 1;
 
   new_res->status_code = 200;
   *out_fp = f;
@@ -1066,7 +1068,15 @@ cleanup:;
     rc = saved_rc;
   }
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(new_res);
+    if (new_res) {
+      if (res_inited) {
+        c_abstract_http_error_t frc = http_response_free(new_res);
+        if (frc != C_ABSTRACT_HTTP_SUCCESS) {
+          rc = frc;
+        }
+      }
+      free(new_res);
+    }
     if (f) {
       fclose(f);
     }
@@ -1266,6 +1276,11 @@ fetch_multi_abort_slots(struct ModalityEventLoop *loop,
       abort_free_slot_res:;
         free(s->res);
         s->res = NULL;
+      }
+      if (s->future && !s->future->is_ready) {
+        s->future->response = NULL;
+        s->future->error_code = (int)primary_rc;
+        s->future->is_ready = 1;
       }
     }
   }

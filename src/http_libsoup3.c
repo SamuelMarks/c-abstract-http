@@ -609,6 +609,10 @@ soup_build_message(const struct HttpTransportContext *ctx,
   if (req->body) {
     if (req->body_len > 0) {
       body_bytes = g_bytes_new(req->body, req->body_len);
+      if (!body_bytes) {
+        g_object_unref(msg);
+        return C_ABSTRACT_HTTP_ERR_NOMEM;
+      }
       soup_message_set_request_body_from_bytes(msg, NULL, body_bytes);
       g_bytes_unref(body_bytes);
     }
@@ -616,6 +620,10 @@ soup_build_message(const struct HttpTransportContext *ctx,
     char buf[4096];
     size_t out_read;
     GByteArray *byte_array = g_byte_array_new();
+    if (!byte_array) {
+      g_object_unref(msg);
+      return C_ABSTRACT_HTTP_ERR_NOMEM;
+    }
     for (;;) {
       c_abstract_http_error_t chunk_rc = req->read_chunk(
           req->read_chunk_user_data, buf, sizeof(buf), &out_read);
@@ -631,6 +639,10 @@ soup_build_message(const struct HttpTransportContext *ctx,
       g_byte_array_append(byte_array, (const guint8 *)buf, (guint)out_read);
     }
     body_bytes = g_byte_array_free_to_bytes(byte_array);
+    if (!body_bytes) {
+      g_object_unref(msg);
+      return C_ABSTRACT_HTTP_ERR_NOMEM;
+    }
     soup_message_set_request_body_from_bytes(msg, NULL, body_bytes);
     g_bytes_unref(body_bytes);
   }
@@ -723,6 +735,7 @@ soup_finalize_result(const struct HttpTransportContext *ctx, SoupMessage *msg,
   char *response_body_copy = NULL;
   c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
+  *res = NULL;
   if (error) {
     if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CONNECTION_REFUSED)) {
       rc = C_ABSTRACT_HTTP_ERR_CONNREFUSED;
@@ -824,7 +837,9 @@ soup_chunk_canceled:;
   rc = C_ABSTRACT_HTTP_ERR_CANCELED;
 
 cleanup:;
-  g_bytes_unref(resp_bytes);
+  if (resp_bytes) {
+    g_bytes_unref(resp_bytes);
+  }
   g_object_unref(msg);
   if (new_res) {
     c_abstract_http_error_t free_rc = http_response_free(new_res);
@@ -850,6 +865,7 @@ http_libsoup3_send(struct HttpTransportContext *ctx,
   if (!ctx || !ctx->session || !req || !res) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
+  *res = NULL;
 
   rc = soup_build_message(ctx, req, &msg);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
@@ -868,6 +884,8 @@ struct soup_multi_batch {
   SoupSession *session;
   /** @brief Non-zero when caller supplied an external loop */
   int caller_loop;
+  /** @brief Active ModalityEventLoop pump timer ID */
+  int active_timer_id;
   /** @brief Number of still-pending async operations */
   size_t remaining;
   /** @brief First error encountered */
@@ -954,12 +972,13 @@ soup_pump_gmain_cb(struct ModalityEventLoop *loop, int timer_id,
   GMainContext *gctx = g_main_context_default();
   (void)timer_id;
 
+  batch->active_timer_id = 0;
   while (g_main_context_iteration(gctx, FALSE)) {
     /* Drain ready GLib main context events */
   }
   if (batch->remaining > 0) {
-    int next_id = 0;
-    return http_loop_add_timer(loop, 1, soup_pump_gmain_cb, batch, &next_id);
+    return http_loop_add_timer(loop, 1, soup_pump_gmain_cb, batch,
+                               &batch->active_timer_id);
   }
   if (batch->caller_loop) {
     return http_loop_stop(loop);
@@ -986,6 +1005,7 @@ NO_DISCARD static c_abstract_http_error_t soup_multi_cleanup_and_return(
     struct ModalityEventLoop *owned_loop, struct ModalityEventLoop *caller_loop,
     int do_wakeup, c_abstract_http_error_t primary_rc) {
   size_t i;
+  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   if (batch->remaining > 0) {
     GMainContext *gctx = g_main_context_default();
@@ -1003,14 +1023,24 @@ NO_DISCARD static c_abstract_http_error_t soup_multi_cleanup_and_return(
   free(slots);
   g_object_unref(cancellable);
 
+  if (caller_loop && batch->active_timer_id > 0) {
+    int tid = batch->active_timer_id;
+    batch->active_timer_id = 0;
+    rc = http_loop_cancel_timer(caller_loop, tid);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      primary_rc = rc;
+      goto soup_finish_loop_state;
+    }
+  }
+
+soup_finish_loop_state:;
   if (owned_loop) {
     c_abstract_http_error_t lrc = http_loop_free(owned_loop);
     if (lrc != C_ABSTRACT_HTTP_SUCCESS) {
       return (primary_rc != C_ABSTRACT_HTTP_SUCCESS) ? primary_rc : lrc;
     }
   } else if (caller_loop && do_wakeup) {
-    c_abstract_http_error_t rc =
-        abstract_http_event_loop_test_unstop(caller_loop);
+    rc = abstract_http_event_loop_test_unstop(caller_loop);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       if (primary_rc == C_ABSTRACT_HTTP_SUCCESS) {
         primary_rc = rc;
@@ -1037,7 +1067,6 @@ NO_DISCARD c_abstract_http_error_t http_libsoup3_send_multi(
   struct soup_multi_slot *slots;
   GCancellable *cancellable;
   size_t i;
-  int timer_id = 0;
   c_abstract_http_error_t rc;
   cah_cppcheck_mut_ptr((void *)ctx);
 
@@ -1115,7 +1144,7 @@ NO_DISCARD c_abstract_http_error_t http_libsoup3_send_multi(
 
   if (batch.remaining > 0) {
     rc = http_loop_add_timer(active_loop, 0, soup_pump_gmain_cb, &batch,
-                             &timer_id);
+                             &batch.active_timer_id);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       return soup_multi_cleanup_and_return(
           &batch, cancellable, slots, multi->count, owned_loop, loop, 1, rc);

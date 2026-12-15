@@ -411,7 +411,7 @@ apple_configure_session_only(const struct HttpConfig *cfg, id scfg) {
   }
   if (cfg->proxy_url) {
     const char *p = strstr(cfg->proxy_url, "://");
-    const char *host_s = p + 3;
+    const char *host_s = p ? (p + 3) : "";
     const char *colon = strchr(host_s, ':');
     const char *slash = strchr(host_s, '/');
     size_t hlen = colon && (!slash || colon < slash)
@@ -419,24 +419,26 @@ apple_configure_session_only(const struct HttpConfig *cfg, id scfg) {
                       : (slash ? (size_t)(slash - host_s) : strlen(host_s));
     int pport = colon && (!slash || colon < slash) ? atoi(colon + 1) : 8080;
     char hbuf[256];
-    if (hlen == 0 || hlen >= sizeof(hbuf)) {
+    CFStringRef hcf;
+    if (!p || hlen == 0 || hlen >= sizeof(hbuf)) {
+      return C_ABSTRACT_HTTP_ERR_INVAL;
+    }
+    memcpy(hbuf, host_s, hlen);
+    hbuf[hlen] = '\0';
+    hcf = CFStringCreateWithCString(kCFAllocatorDefault, hbuf,
+                                    kCFStringEncodingUTF8);
+    if (!hcf) {
       return C_ABSTRACT_HTTP_ERR_INVAL;
     }
     {
-      CFMutableDictionaryRef pdict;
-      CFStringRef hcf;
-      CFNumberRef pnum;
+      CFMutableDictionaryRef pdict = CFDictionaryCreateMutable(
+          kCFAllocatorDefault, 4, &kCFTypeDictionaryKeyCallBacks,
+          &kCFTypeDictionaryValueCallBacks);
+      CFNumberRef pnum =
+          CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &pport);
       int one = 1;
-      CFNumberRef en_num;
-      memcpy(hbuf, host_s, hlen);
-      hbuf[hlen] = '\0';
-      pdict = CFDictionaryCreateMutable(kCFAllocatorDefault, 4,
-                                        &kCFTypeDictionaryKeyCallBacks,
-                                        &kCFTypeDictionaryValueCallBacks);
-      hcf = CFStringCreateWithCString(kCFAllocatorDefault, hbuf,
-                                      kCFStringEncodingUTF8);
-      pnum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &pport);
-      en_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &one);
+      CFNumberRef en_num =
+          CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &one);
       CFDictionarySetValue(pdict, kCFNetworkProxiesHTTPEnable, en_num);
       CFDictionarySetValue(pdict, kCFNetworkProxiesHTTPProxy, hcf);
       CFDictionarySetValue(pdict, kCFNetworkProxiesHTTPPort, pnum);
@@ -675,9 +677,9 @@ apple_publish_and_finish_batch(struct AppleURLSessionBatch *batch, id session,
       session, sel_registerName("finishTasksAndInvalidate"));
 
   if (batch->has_pipe) {
+    int wfd = batch->notify_pipe[1];
     char b = 'd';
-    ssize_t nw = write(batch->notify_pipe[1], &b, 1);
-    close(batch->notify_pipe[1]);
+    ssize_t nw = write(wfd, &b, 1);
     return (nw < 0 && slot_rc == C_ABSTRACT_HTTP_SUCCESS)
                ? C_ABSTRACT_HTTP_ERR_IO
                : slot_rc;
@@ -1361,6 +1363,7 @@ NO_DISCARD static c_abstract_http_error_t
 apple_multi_pipe_cb(struct ModalityEventLoop *loop, int fd, int revents,
                     void *user_data) {
   struct AppleURLSessionBatch *batch = (struct AppleURLSessionBatch *)user_data;
+  int wfd = batch->notify_pipe[1];
   char drain[16];
   c_abstract_http_error_t rm_rc;
   (void)revents;
@@ -1370,9 +1373,11 @@ apple_multi_pipe_cb(struct ModalityEventLoop *loop, int fd, int revents,
   rm_rc = http_loop_remove_fd(loop, fd);
   if (rm_rc != C_ABSTRACT_HTTP_SUCCESS) {
     close(fd);
+    close(wfd);
     return apple_publish_and_free_batch(batch, rm_rc);
   }
   close(fd);
+  close(wfd);
   return apple_publish_and_free_batch(batch, C_ABSTRACT_HTTP_SUCCESS);
 }
 
@@ -1946,6 +1951,16 @@ http_apple_cfstream_send(struct HttpTransportContext *ctx,
     CFStringRef val = CFStringCreateWithCString(kCFAllocatorDefault,
                                                 req->headers.headers[i].value,
                                                 kCFStringEncodingUTF8);
+    if (!key || !val) {
+      if (key) {
+        CFRelease(key);
+      }
+      if (val) {
+        CFRelease(val);
+      }
+      rc = C_ABSTRACT_HTTP_ERR_INVAL;
+      goto cleanup;
+    }
     CFHTTPMessageSetHeaderFieldValue(requestRef, key, val);
     CFRelease(key);
     CFRelease(val);
@@ -2100,6 +2115,7 @@ cleanup:
     state.bodyData = NULL;
   }
   if (readStream) {
+    CFReadStreamSetClient(readStream, kCFStreamEventNone, NULL, NULL);
     if (stream_opened) {
       CFReadStreamUnscheduleFromRunLoop(readStream, state.runloop,
                                         kCFRunLoopCommonModes);
@@ -2149,10 +2165,24 @@ apple_cfstream_multi_worker_impl(struct AppleMultiWorkerCtx *wctx) {
   pending = (int)wctx->multi->count;
 
   if (!states || !streams) {
-    if (states)
-      free(states);
-    if (streams)
-      free(streams);
+    for (i = 0; i < wctx->multi->count; ++i) {
+      if (wctx->futures[i]) {
+        wctx->futures[i]->response = NULL;
+        wctx->futures[i]->error_code = (int)C_ABSTRACT_HTTP_ERR_NOMEM;
+        wctx->futures[i]->is_ready = 1;
+      }
+    }
+    if (wctx->loop) {
+      c_abstract_http_error_t w_rc = http_loop_wakeup(wctx->loop);
+      if (w_rc != C_ABSTRACT_HTTP_SUCCESS) {
+        free(states);
+        free(streams);
+        free(wctx);
+        return w_rc;
+      }
+    }
+    free(states);
+    free(streams);
     free(wctx);
     return C_ABSTRACT_HTTP_ERR_NOMEM;
   }
@@ -2253,6 +2283,7 @@ apple_cfstream_multi_worker_impl(struct AppleMultiWorkerCtx *wctx) {
 
     {
       size_t j;
+      int bad_hdr = 0;
       for (j = 0; j < req->headers.count; ++j) {
         CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault,
                                                     req->headers.headers[j].key,
@@ -2260,9 +2291,25 @@ apple_cfstream_multi_worker_impl(struct AppleMultiWorkerCtx *wctx) {
         CFStringRef val = CFStringCreateWithCString(
             kCFAllocatorDefault, req->headers.headers[j].value,
             kCFStringEncodingUTF8);
+        if (!key || !val) {
+          if (key) {
+            CFRelease(key);
+          }
+          if (val) {
+            CFRelease(val);
+          }
+          bad_hdr = 1;
+          break;
+        }
         CFHTTPMessageSetHeaderFieldValue(requestRef, key, val);
         CFRelease(key);
         CFRelease(val);
+      }
+      if (bad_hdr) {
+        CFRelease(requestRef);
+        states[i].error = C_ABSTRACT_HTTP_ERR_INVAL;
+        pending--;
+        continue;
       }
     }
 
@@ -2346,6 +2393,9 @@ apple_cfstream_multi_worker_impl(struct AppleMultiWorkerCtx *wctx) {
     c_abstract_http_error_t batch_ext_rc = C_ABSTRACT_HTTP_SUCCESS;
     for (i = 0; i < wctx->multi->count; ++i) {
       if (streams[i]) {
+        CFReadStreamSetClient(streams[i], kCFStreamEventNone, NULL, NULL);
+        CFReadStreamUnscheduleFromRunLoop(streams[i], states[i].runloop,
+                                          kCFRunLoopCommonModes);
         CFReadStreamClose(streams[i]);
         if (!states[i].error) {
           ext_rc = apple_multi_extract_into(&states[i], streams[i]);
@@ -2607,6 +2657,8 @@ apple_try_p12_import(CFDataRef pfx_data, const char *pass_bytes,
           *out_id = ident;
         }
       }
+    }
+    if (items) {
       CFRelease(items);
     }
   }
@@ -2864,6 +2916,17 @@ cleanup:
   if (anchors) {
     CFRelease(anchors);
   }
+  free(ctx->config.ca_path);
+  ctx->config.ca_path = NULL;
+  free(ctx->config.ca_buffer);
+  ctx->config.ca_buffer = NULL;
+  ctx->config.ca_buffer_len = 0;
+  free(ctx->config.client_cert_path);
+  ctx->config.client_cert_path = NULL;
+  free(ctx->config.client_key_path);
+  ctx->config.client_key_path = NULL;
+  free(ctx->config.cert_pin_sha256);
+  ctx->config.cert_pin_sha256 = NULL;
   return rc;
 }
 
@@ -3035,10 +3098,17 @@ static void *apple_multi_worker(void *arg) {
 NO_DISCARD c_abstract_http_error_t http_apple_send_multi(
     struct HttpTransportContext *ctx, struct ModalityEventLoop *loop,
     const struct HttpMultiRequest *multi, struct HttpFuture **futures) {
+  size_t i;
   LOG_DEBUG("http_apple_send_multi: Entering");
-  if (!ctx || !multi || !futures) {
+  if (!ctx || !multi || !futures || (multi->count > 0 && !multi->requests)) {
     LOG_DEBUG("http_apple_send_multi: Error EINVAL");
     return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  for (i = 0; i < multi->count; ++i) {
+    if (!futures[i]) {
+      LOG_DEBUG("http_apple_send_multi: Error EINVAL (null future)");
+      return C_ABSTRACT_HTTP_ERR_INVAL;
+    }
   }
 
   if (ctx->use_nsurlsession) {

@@ -288,6 +288,9 @@ static void soup_message_set_request_body_from_bytes(SoupMessage *msg,
 }
 
 static GByteArray *g_byte_array_new(void) {
+  if (g_mock_libsoup3_msg_new_fail == 4) {
+    return NULL;
+  }
   return (GByteArray *)calloc(1, sizeof(GByteArray));
 }
 
@@ -319,6 +322,11 @@ static guint8 *g_byte_array_free(GByteArray *arr, gboolean free_segment) {
 static GBytes *g_byte_array_free_to_bytes(GByteArray *arr) {
   GBytes *b;
   if (!arr) {
+    return NULL;
+  }
+  if (g_mock_libsoup3_msg_new_fail == 5) {
+    free(arr->data);
+    free(arr);
     return NULL;
   }
   b = (GBytes *)calloc(1, sizeof(GBytes));

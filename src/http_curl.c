@@ -1313,6 +1313,8 @@ NO_DISCARD static c_abstract_http_error_t
 ABSTRACT_HTTP_CHECK_MULTI_INFO(struct HttpTransportContext *ctx) {
   CURLMsg *msg;
   int msgs_left;
+  c_abstract_http_error_t first_err = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t rc_f = C_ABSTRACT_HTTP_SUCCESS;
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
   if (g_mock_curl_check_multi_info_fail) {
     return C_ABSTRACT_HTTP_ERR_IO;
@@ -1323,15 +1325,17 @@ ABSTRACT_HTTP_CHECK_MULTI_INFO(struct HttpTransportContext *ctx) {
     CURLcode res_code = msg->data.result;
     struct CurlMultiTask *task = NULL;
     struct HttpResponse *res = NULL;
-    c_abstract_http_error_t rc_f = C_ABSTRACT_HTTP_SUCCESS;
 
     ABSTRACT_HTTP_CURL_EASY_GETINFO(easy, CURLINFO_PRIVATE, &task);
     rc_f = curl_unlink_multi_task(ctx, task);
     if (rc_f != C_ABSTRACT_HTTP_SUCCESS) {
+      if (first_err == C_ABSTRACT_HTTP_SUCCESS) {
+        first_err = rc_f;
+      }
       ABSTRACT_HTTP_CURL_MULTI_REMOVE_HANDLE(ctx->multi, easy);
       curl_easy_setopt(easy, CURLOPT_PRIVATE, NULL);
       curl_easy_cleanup(easy);
-      return rc_f;
+      goto curl_next_multi_msg;
     }
     ABSTRACT_HTTP_CURL_MULTI_REMOVE_HANDLE(ctx->multi, easy);
     curl_easy_setopt(easy, CURLOPT_PRIVATE, NULL);
@@ -1348,8 +1352,10 @@ ABSTRACT_HTTP_CHECK_MULTI_INFO(struct HttpTransportContext *ctx) {
     task->future->is_ready = 1;
     curl_easy_cleanup(easy);
     free(task);
+    rc_f = C_ABSTRACT_HTTP_SUCCESS;
+  curl_next_multi_msg:;
   }
-  return C_ABSTRACT_HTTP_SUCCESS;
+  return (first_err != C_ABSTRACT_HTTP_SUCCESS) ? first_err : rc_f;
 }
 
 /**
@@ -1750,19 +1756,22 @@ NO_DISCARD c_abstract_http_error_t http_curl_send_multi(
       CURLM_OK) {
     LOG_DEBUG(
         "http_curl_send_multi: Error ABSTRACT_HTTP_CURL_MULTI_SETOPT failed");
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup_multi_opts;
   }
   if (ABSTRACT_HTTP_CURL_MULTI_SETOPT(ctx->multi, CURLMOPT_TIMERFUNCTION,
                                       multi_timer_function) != CURLM_OK) {
     LOG_DEBUG(
         "http_curl_send_multi: Error ABSTRACT_HTTP_CURL_MULTI_SETOPT failed");
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup_multi_opts;
   }
   if (ABSTRACT_HTTP_CURL_MULTI_SETOPT(ctx->multi, CURLMOPT_TIMERDATA, ctx) !=
       CURLM_OK) {
     LOG_DEBUG(
         "http_curl_send_multi: Error ABSTRACT_HTTP_CURL_MULTI_SETOPT failed");
-    return C_ABSTRACT_HTTP_ERR_IO;
+    rc = C_ABSTRACT_HTTP_ERR_IO;
+    goto cleanup_multi_opts;
   }
 
   for (i = 0; i < multi->count; ++i) {
@@ -1843,9 +1852,15 @@ curl_multi_cancel_timer:;
   if (!ctx->active_tasks) {
     trc = curl_cancel_multi_timer(ctx);
     if (trc != C_ABSTRACT_HTTP_SUCCESS) {
-      goto curl_multi_rollback_done;
+      goto cleanup_multi_opts;
     }
   }
-curl_multi_rollback_done:;
+cleanup_multi_opts:;
+  if (!ctx->active_tasks) {
+    curl_multi_setopt(ctx->multi, CURLMOPT_SOCKETFUNCTION, NULL);
+    curl_multi_setopt(ctx->multi, CURLMOPT_SOCKETDATA, NULL);
+    curl_multi_setopt(ctx->multi, CURLMOPT_TIMERFUNCTION, NULL);
+    curl_multi_setopt(ctx->multi, CURLMOPT_TIMERDATA, NULL);
+  }
   return (rc != C_ABSTRACT_HTTP_SUCCESS) ? rc : trc;
 }

@@ -30,19 +30,21 @@
 NO_DISCARD c_abstract_http_error_t c_abstract_http_sse_init(
     struct HttpRequest *req, const struct c_abstract_http_sse_config *config) {
   c_abstract_http_error_t res;
+  size_t orig_hdr_count;
 
   LOG_DEBUG("c_abstract_http_sse_init: Entering");
   if (!req) {
     LOG_DEBUG("c_abstract_http_sse_init: Error EINVAL");
     return C_ABSTRACT_HTTP_ERR_INVAL;
   }
+  orig_hdr_count = req->headers.count;
 
   res = http_headers_add(&req->headers, "Accept", "text/event-stream");
   if (res != C_ABSTRACT_HTTP_SUCCESS) {
     LOG_DEBUG("c_abstract_http_sse_init: Error http_headers_add (Accept) "
               "failed with %d",
               (int)res);
-    return res;
+    goto cleanup;
   }
 
   res = http_headers_add(&req->headers, "Connection", "keep-alive");
@@ -50,7 +52,7 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_sse_init(
     LOG_DEBUG("c_abstract_http_sse_init: Error http_headers_add (Connection) "
               "failed with %d",
               (int)res);
-    return res;
+    goto cleanup;
   }
 
   res = http_headers_add(&req->headers, "Cache-Control", "no-cache");
@@ -58,7 +60,7 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_sse_init(
     LOG_DEBUG("c_abstract_http_sse_init: Error http_headers_add "
               "(Cache-Control) failed with %d",
               (int)res);
-    return res;
+    goto cleanup;
   }
 
   if (config && config->last_event_id) {
@@ -68,12 +70,22 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_sse_init(
       LOG_DEBUG("c_abstract_http_sse_init: Error http_headers_add "
                 "(Last-Event-ID) failed with %d",
                 (int)res);
-      return res;
+      goto cleanup;
     }
   }
 
   LOG_DEBUG("c_abstract_http_sse_init: Success");
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  while (req->headers.count > orig_hdr_count) {
+    req->headers.count--;
+    free(req->headers.headers[req->headers.count].key);
+    req->headers.headers[req->headers.count].key = NULL;
+    free(req->headers.headers[req->headers.count].value);
+    req->headers.headers[req->headers.count].value = NULL;
+  }
+  return res;
 }
 
 /**
@@ -488,18 +500,19 @@ sse_fail_sync_loop(struct sse_parser_ctx *parser,
                    c_abstract_http_sse_on_error on_err, void *user_data,
                    c_abstract_http_error_t status) {
   c_abstract_http_error_t rch;
+  c_abstract_http_error_t err_rc = C_ABSTRACT_HTTP_SUCCESS;
   rch = sse_parser_destroy(parser);
   if (rch != C_ABSTRACT_HTTP_SUCCESS) {
-    return rch;
+    goto notify_sync_err;
   }
+notify_sync_err:;
   if (on_err) {
-    c_abstract_http_error_t err_rc;
     err_rc = on_err(status, user_data);
     if (err_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return err_rc;
+      return (rch != C_ABSTRACT_HTTP_SUCCESS) ? rch : err_rc;
     }
   }
-  return status;
+  return (rch != C_ABSTRACT_HTTP_SUCCESS) ? rch : status;
 }
 
 /**
@@ -1327,6 +1340,7 @@ c_abstract_http_sse_free(struct HttpRequest *req) {
     struct sse_parser_ctx *pctx = (struct sse_parser_ctx *)req->sse_ctx;
     c_abstract_http_error_t crc = C_ABSTRACT_HTTP_SUCCESS;
     c_abstract_http_error_t rrc = C_ABSTRACT_HTTP_SUCCESS;
+    c_abstract_http_error_t krc = C_ABSTRACT_HTTP_SUCCESS;
     c_abstract_http_error_t frc = C_ABSTRACT_HTTP_SUCCESS;
     c_abstract_http_error_t rch;
 
@@ -1347,6 +1361,18 @@ c_abstract_http_sse_free(struct HttpRequest *req) {
           }
         }
       free_future_only:;
+        if (!lctx->future.is_ready) {
+          if (lctx->future.internal_state) {
+            krc = http_future_cancel(&lctx->future);
+            if (krc != C_ABSTRACT_HTTP_SUCCESS) {
+              goto destroy_sse_future;
+            }
+          } else {
+            lctx->future.error_code = (int)C_ABSTRACT_HTTP_ERR_CANCELED;
+            lctx->future.is_ready = 1;
+          }
+        }
+      destroy_sse_future:;
         lctx->future_active = 0;
         frc = http_future_free(&lctx->future);
         if (frc != C_ABSTRACT_HTTP_SUCCESS) {
@@ -1380,6 +1406,9 @@ c_abstract_http_sse_free(struct HttpRequest *req) {
     }
     if (rrc != C_ABSTRACT_HTTP_SUCCESS) {
       return rrc;
+    }
+    if (krc != C_ABSTRACT_HTTP_SUCCESS) {
+      return krc;
     }
     if (frc != C_ABSTRACT_HTTP_SUCCESS) {
       return frc;

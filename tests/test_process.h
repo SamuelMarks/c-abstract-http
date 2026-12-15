@@ -1243,6 +1243,23 @@ TEST test_process_deserialize_cleanup_and_overflow(void) {
   g_mock_waitpid_fail = 0;
   ASSERT_EQ(-1, exit_code);
 
+#if !defined(_WIN32) && !defined(__MSDOS__) && !defined(__DOS__) &&            \
+    !defined(DOS)
+  /* 6. abstract_http_ipc_pipe_init dup() failure when fd == 0 closes pipes */
+  {
+    struct AbstractHttpIpcPipe p0;
+    int saved_stdin = dup(0);
+    ASSERT(saved_stdin >= 0);
+    memset(&p0, 0, sizeof(p0));
+    close(0);
+    g_mock_write_partial = 3;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, abstract_http_ipc_pipe_init(&p0));
+    g_mock_write_partial = 0;
+    ASSERT(dup2(saved_stdin, 0) >= 0);
+    close(saved_stdin);
+  }
+#endif
+
   PASS();
 }
 #endif

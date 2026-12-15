@@ -14,15 +14,20 @@
 
 #if defined(_WIN32) && defined(_MSC_VER) && !defined(__INTEL_COMPILER)
 #if defined(_M_AMD64) && !defined(_AMD64_)
+/** @brief Target architecture marker for x86_64 Windows headers */
 #define _AMD64_
 #elif defined(_M_IX86) && !defined(_X86_)
+/** @brief Target architecture marker for x86 Windows headers */
 #define _X86_
 #elif defined(_M_ARM64) && !defined(_ARM64_)
+/** @brief Target architecture marker for ARM64 Windows headers */
 #define _ARM64_
 #elif defined(_M_ARM) && !defined(_ARM_)
+/** @brief Target architecture marker for ARM Windows headers */
 #define _ARM_
 #endif
 #if _MSC_VER < 1900
+/** @brief Legacy MSVC fallback mapping snprintf to _snprintf */
 #define snprintf _snprintf
 #endif
 #endif

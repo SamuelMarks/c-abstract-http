@@ -28,6 +28,52 @@ extern "C" {
 #include "mock_alloc.h"
 /* clang-format on */
 
+/**
+ * @brief External event-loop add_timer hook assigning synthetic timer ID 77.
+ * @param ctx External context.
+ * @param timeout_ms Timeout in ms.
+ * @param cb Timer callback.
+ * @param user_data Callback context.
+ * @param out_timer_id Output timer ID.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
+NO_DISCARD static c_abstract_http_error_t
+uv_test_ext_add_timer(void *ctx, long timeout_ms, http_timer_cb cb,
+                      void *user_data, int *out_timer_id) {
+  (void)ctx;
+  (void)timeout_ms;
+  (void)cb;
+  (void)user_data;
+  if (out_timer_id) {
+    *out_timer_id = 77;
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
+/**
+ * @brief External event-loop cancel_timer hook controlled by integer flag.
+ * @param ctx Pointer to int fail flag.
+ * @param timer_id Timer ID to cancel.
+ * @return C_ABSTRACT_HTTP_SUCCESS or C_ABSTRACT_HTTP_ERR_IO.
+ */
+NO_DISCARD static c_abstract_http_error_t
+uv_test_ext_cancel_timer(void *ctx, int timer_id) {
+  int *fail_cancel = (int *)ctx;
+  (void)timer_id;
+  return (fail_cancel && *fail_cancel) ? C_ABSTRACT_HTTP_ERR_IO
+                                       : C_ABSTRACT_HTTP_SUCCESS;
+}
+
+/**
+ * @brief External event-loop wakeup no-op hook.
+ * @param ctx External context.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
+NO_DISCARD static c_abstract_http_error_t uv_test_ext_wakeup_ok(void *ctx) {
+  (void)ctx;
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
 struct libuv_TestChunkState {
   /** @brief Documented */
   int call_count;
@@ -2281,6 +2327,45 @@ TEST test_libuv_socks5_and_keep_alive(void) {
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_libuv_context_free(ctx));
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
             c_abstract_http_test_set_libuv_pool_close_fail(0));
+
+  /* External caller_loop pump_timer_id cancellation on run failure */
+  {
+    struct HttpTransportContext *mctx = NULL;
+    struct ModalityEventLoop *eloop = NULL;
+    struct HttpLoopHooks lhooks;
+    struct HttpMultiRequest mm;
+    struct HttpFuture mf;
+    struct HttpFuture *mfuts[1];
+    int cancel_fail = 0;
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_libuv_context_init(&mctx));
+    memset(&lhooks, 0, sizeof(lhooks));
+    lhooks.external_context = &cancel_fail;
+    lhooks.add_timer = uv_test_ext_add_timer;
+    lhooks.cancel_timer = uv_test_ext_cancel_timer;
+    lhooks.wakeup = uv_test_ext_wakeup_ok;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_loop_init_external(&eloop, &lhooks));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_init(&mm));
+    req.url = (char *)"http://127.0.0.1:8080/ok";
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&mm, &req));
+    mfuts[0] = &mf;
+
+    memset(&mf, 0, sizeof(mf));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOTSUP,
+              http_libuv_send_multi(mctx, eloop, &mm, mfuts));
+    ASSERT_EQ(1, mf.is_ready);
+
+    cancel_fail = 1;
+    memset(&mf, 0, sizeof(mf));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+              http_libuv_send_multi(mctx, eloop, &mm, mfuts));
+    ASSERT_EQ(1, mf.is_ready);
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&mm));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(eloop));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_libuv_context_free(mctx));
+  }
 
   req.url = NULL;
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));

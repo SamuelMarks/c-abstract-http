@@ -404,25 +404,34 @@ TEST test_thread_pool_edge_cases(void) {
               abstract_http_thread_pool_push(test_pool, dummy_cb_thread, NULL));
     g_mock_mutex_fail = 0;
 
-    /* free: mutex_lock fail */
+    /* free: mutex_lock fail (completes full single-call teardown) */
     g_mock_mutex_fail = 1;
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
               abstract_http_thread_pool_free(test_pool));
     g_mock_mutex_fail = 0;
+    test_pool = NULL;
 
     /* free: cond_broadcast fail */
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              abstract_http_thread_pool_test_create_dummy(&test_pool));
     g_mock_cond_fail = 3;
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
               abstract_http_thread_pool_free(test_pool));
     g_mock_cond_fail = 0;
+    test_pool = NULL;
 
     /* free: unlock fail after broadcast */
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              abstract_http_thread_pool_test_create_dummy(&test_pool));
     g_mock_mutex_fail = 2;
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
               abstract_http_thread_pool_free(test_pool));
     g_mock_mutex_fail = 0;
+    test_pool = NULL;
 
     /* free successfully */
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              abstract_http_thread_pool_test_create_dummy(&test_pool));
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
               abstract_http_thread_pool_free(test_pool));
   }
@@ -705,14 +714,13 @@ TEST test_thread_pool_fallback_paths(void) {
   g_mock_cond_fail = 0;
   g_mock_mutex_fail = 0;
 
-  /* Combined cond_broadcast + mutex_unlock failure in free */
+  /* Combined cond_broadcast + mutex_unlock failure in free (tears down in one
+   * call) */
   g_mock_cond_fail = 3;
   g_mock_mutex_fail = 2;
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, abstract_http_thread_pool_free(pool));
   g_mock_cond_fail = 0;
   g_mock_mutex_fail = 0;
-
-  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, abstract_http_thread_pool_free(pool));
 
   PASS();
 }

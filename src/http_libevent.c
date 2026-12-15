@@ -1410,7 +1410,8 @@ NO_DISCARD static c_abstract_http_error_t ev_submit_request_on_base(
                           method_cmd,
 #endif
                           req_uri) != 0) {
-#if defined(C_ABSTRACT_HTTP_HAVE_REAL_LIBEVENT)
+#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
+    defined(C_ABSTRACT_HTTP_HAVE_REAL_LIBEVENT)
     req_ev = NULL;
 #endif
     rc = (c_abstract_http_error_t)ECONNREFUSED;
@@ -1606,7 +1607,8 @@ ev_send_single_hop(struct HttpTransportContext *ctx,
   }
 after_ev_err_res_free:;
 
-#if !defined(C_ABSTRACT_HTTP_HAVE_REAL_LIBEVENT)
+#if defined(C_ABSTRACT_HTTP_TEST_OOM) &&                                       \
+    !defined(C_ABSTRACT_HTTP_HAVE_REAL_LIBEVENT)
   evhttp_request_free(req_ev);
 #endif
   evhttp_connection_free(state.conn);
@@ -1780,6 +1782,7 @@ struct ev_multi_batch {
   struct ev_multi_slot *slots;       /**< Array of per-request slots */
   size_t count;                      /**< Total slot count */
   int caller_loop;                   /**< Non-zero when caller owns loop */
+  int pump_timer_id;                 /**< Active ModalityEventLoop timer ID */
   c_abstract_http_error_t first_err; /**< First error observed across batch */
 };
 
@@ -1843,6 +1846,7 @@ ev_pump_nonblock_cb(struct ModalityEventLoop *loop, int timer_id,
   int lrc;
   (void)timer_id;
 
+  batch->pump_timer_id = 0;
   lrc = event_base_loop(batch->base, EVLOOP_NONBLOCK);
 
   for (i = 0; i < batch->count; ++i) {
@@ -1861,8 +1865,8 @@ ev_pump_nonblock_cb(struct ModalityEventLoop *loop, int timer_id,
   }
 
   if (pending > 0) {
-    int next_id = 0;
-    return http_loop_add_timer(loop, 1, ev_pump_nonblock_cb, batch, &next_id);
+    return http_loop_add_timer(loop, 1, ev_pump_nonblock_cb, batch,
+                               &batch->pump_timer_id);
   }
   if (batch->caller_loop) {
     return http_loop_stop(loop);
@@ -1928,11 +1932,10 @@ ev_arm_multi_slot(struct HttpTransportContext *ctx,
 NO_DISCARD static c_abstract_http_error_t
 ev_drive_multi_loop(struct ModalityEventLoop *active_loop,
                     struct ev_multi_batch *batch) {
-  int timer_id = 0;
   c_abstract_http_error_t rc;
 
   rc = http_loop_add_timer(active_loop, 0, ev_pump_nonblock_cb, batch,
-                           &timer_id);
+                           &batch->pump_timer_id);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     return rc;
   }
@@ -1941,6 +1944,7 @@ ev_drive_multi_loop(struct ModalityEventLoop *active_loop,
 
 /**
  * @brief Tear down `http_libevent_send_multi` resources and finalize loop.
+ * @param batch Batch coordinator state.
  * @param slots Slot array to release.
  * @param count Number of slots.
  * @param base Shared `event_base`.
@@ -1950,28 +1954,40 @@ ev_drive_multi_loop(struct ModalityEventLoop *active_loop,
  * @return Final `c_abstract_http_error_t`.
  */
 NO_DISCARD static c_abstract_http_error_t ev_finish_multi_cleanup(
-    struct ev_multi_slot *slots, size_t count, struct event_base *base,
-    struct ModalityEventLoop *owned_loop, struct ModalityEventLoop *caller_loop,
-    c_abstract_http_error_t primary_rc) {
+    struct ev_multi_batch *batch, struct ev_multi_slot *slots, size_t count,
+    struct event_base *base, struct ModalityEventLoop *owned_loop,
+    struct ModalityEventLoop *caller_loop, c_abstract_http_error_t primary_rc) {
   size_t i;
   c_abstract_http_error_t cleanup_err = C_ABSTRACT_HTTP_SUCCESS;
   c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
 
   for (i = 0; i < count; ++i) {
-    if (!slots[i].settled && slots[i].res) {
-      struct HttpResponse *tmp_res = slots[i].res;
-      slots[i].res = NULL;
-      rc = http_response_free(tmp_res);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        if (cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
-          cleanup_err = rc;
+    if (!slots[i].settled) {
+      if (slots[i].res) {
+        struct HttpResponse *tmp_res = slots[i].res;
+        slots[i].res = NULL;
+        rc = http_response_free(tmp_res);
+        if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+          if (cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
+            cleanup_err = rc;
+          }
+          goto ev_slot_free_res_ptr;
         }
-        goto ev_slot_free_res_ptr;
+      ev_slot_free_res_ptr:;
+        free(tmp_res);
       }
-    ev_slot_free_res_ptr:;
-      free(tmp_res);
+      if (slots[i].future) {
+        slots[i].future->response = NULL;
+        slots[i].future->error_code =
+            (int)((primary_rc != C_ABSTRACT_HTTP_SUCCESS)
+                      ? primary_rc
+                      : C_ABSTRACT_HTTP_ERR_CANCELED);
+        slots[i].future->is_ready = 1;
+      }
+      slots[i].settled = 1;
     }
-#if !defined(C_ABSTRACT_HTTP_HAVE_REAL_LIBEVENT)
+#if defined(C_ABSTRACT_HTTP_TEST_OOM) &&                                       \
+    !defined(C_ABSTRACT_HTTP_HAVE_REAL_LIBEVENT)
     evhttp_request_free(slots[i].req_ev);
 #endif
     evhttp_connection_free(slots[i].st.conn);
@@ -1992,6 +2008,19 @@ NO_DISCARD static c_abstract_http_error_t ev_finish_multi_cleanup(
   }
   free(slots);
   event_base_free(base);
+
+  if (caller_loop && batch->pump_timer_id > 0) {
+    int tid = batch->pump_timer_id;
+    batch->pump_timer_id = 0;
+    rc = http_loop_cancel_timer(caller_loop, tid);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      if (cleanup_err == C_ABSTRACT_HTTP_SUCCESS) {
+        cleanup_err = rc;
+      }
+      goto ev_finish_loop_state;
+    }
+  }
+ev_finish_loop_state:;
 
   if (owned_loop) {
     rc = http_loop_free(owned_loop);
@@ -2086,8 +2115,8 @@ NO_DISCARD c_abstract_http_error_t http_libevent_send_multi(
                            &active_slots);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       if (!slots[i].settled) {
-        return ev_finish_multi_cleanup(slots, multi->count, base, owned_loop,
-                                       loop, rc);
+        return ev_finish_multi_cleanup(&batch, slots, multi->count, base,
+                                       owned_loop, loop, rc);
       }
       goto next_ev_multi_slot;
     }
@@ -2098,11 +2127,11 @@ NO_DISCARD c_abstract_http_error_t http_libevent_send_multi(
     rc = ev_drive_multi_loop(active_loop, &batch);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       return ev_finish_multi_cleanup(
-          slots, multi->count, base, owned_loop, loop,
+          &batch, slots, multi->count, base, owned_loop, loop,
           batch.first_err != C_ABSTRACT_HTTP_SUCCESS ? batch.first_err : rc);
     }
   }
 
-  return ev_finish_multi_cleanup(slots, multi->count, base, owned_loop, loop,
-                                 batch.first_err);
+  return ev_finish_multi_cleanup(&batch, slots, multi->count, base, owned_loop,
+                                 loop, batch.first_err);
 }

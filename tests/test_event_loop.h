@@ -1795,6 +1795,15 @@ TEST test_event_loop_fd_and_timer_rollback(void) {
   ASSERT_EQ(3, timer_hits);
 
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(tloop));
+  tloop = NULL;
+
+  /* 6. Native mux wakeup-pipe registration failure closes kq_fd/epoll_fd */
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_native_mux_fail(2));
+  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_loop_init(&tloop));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_native_mux_fail(0));
+  ASSERT_EQ(NULL, tloop);
   PASS();
 }
 #endif

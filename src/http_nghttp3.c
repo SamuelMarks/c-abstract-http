@@ -732,21 +732,39 @@ http_nghttp3_context_init(struct HttpTransportContext **ctx) {
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
+#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
+    defined(C_ABSTRACT_HTTP_HAVE_REAL_NGHTTP3)
+NO_DISCARD static c_abstract_http_error_t
+ngh3_real_free_sess(struct HttpTransportContext *ctx, ngtcp2_conn *qconn,
+                    nghttp3_conn *h3conn);
+#endif
+
 NO_DISCARD c_abstract_http_error_t
 http_nghttp3_context_free(struct HttpTransportContext *ctx) {
   c_abstract_http_error_t rch;
+  c_abstract_http_error_t src = C_ABSTRACT_HTTP_SUCCESS;
   if (!ctx) {
     return C_ABSTRACT_HTTP_SUCCESS;
   }
+#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
+    defined(C_ABSTRACT_HTTP_HAVE_REAL_NGHTTP3)
+  if (ctx->active_real_sess) {
+    src = ngh3_real_free_sess(ctx, NULL, NULL);
+    if (src != C_ABSTRACT_HTTP_SUCCESS) {
+      goto ngh3_free_ctx_fields;
+    }
+  }
+ngh3_free_ctx_fields:;
+#endif
   free(ctx->proxy_host);
   ctx->proxy_host = NULL;
   rch = http_config_free(&ctx->config);
   if (rch != C_ABSTRACT_HTTP_SUCCESS) {
     free(ctx);
-    return rch;
+    return (src != C_ABSTRACT_HTTP_SUCCESS) ? src : rch;
   }
   free(ctx);
-  return C_ABSTRACT_HTTP_SUCCESS;
+  return src;
 }
 
 /**
@@ -1076,8 +1094,13 @@ struct ngh3_real_udp_sess {
   ngtcp2_crypto_picotls_ctx ptls_cctx;
   /** @brief picotls client context */
   ptls_context_t ptls_ctx;
+  /** @brief Storage for ngtcp2 QUIC transport parameters TLS extension */
+  ptls_raw_extension_t ptls_exts[2];
   /** @brief Non-zero once `ptls_cctx` initialized */
   int has_ptls;
+  /** @brief Non-zero once `ngtcp2_crypto_picotls_configure_client_session` ran
+   */
+  int has_ptls_session;
 #endif
 };
 
@@ -1408,24 +1431,28 @@ ngh3_real_free_sess(struct HttpTransportContext *ctx, ngtcp2_conn *qconn,
     s->h3conn = NULL;
     s->qconn = NULL;
 #if defined(CAH_NGTCP2_HAVE_OSSL)
+    if (s->ssl) {
+      SSL_set_app_data(s->ssl, NULL);
+      SSL_free(s->ssl);
+      s->ssl = NULL;
+    }
     if (s->ossl_ctx) {
       ngtcp2_crypto_ossl_ctx_del(s->ossl_ctx);
       s->ossl_ctx = NULL;
     }
-    if (s->ssl) {
-      SSL_set_app_data(s->ssl, NULL);
-      SSL_free(s->ssl);
-    }
     if (s->ssl_ctx) {
       SSL_CTX_free(s->ssl_ctx);
+      s->ssl_ctx = NULL;
     }
 #elif defined(CAH_NGTCP2_HAVE_QUICTLS)
     if (s->ssl) {
       SSL_set_app_data(s->ssl, NULL);
       SSL_free(s->ssl);
+      s->ssl = NULL;
     }
     if (s->ssl_ctx) {
       SSL_CTX_free(s->ssl_ctx);
+      s->ssl_ctx = NULL;
     }
 #elif defined(CAH_NGTCP2_HAVE_GNUTLS)
     if (s->has_gtls_sess) {
@@ -1436,11 +1463,16 @@ ngh3_real_free_sess(struct HttpTransportContext *ctx, ngtcp2_conn *qconn,
     }
 #elif defined(CAH_NGTCP2_HAVE_PICOTLS)
     if (s->has_ptls) {
+      if (s->has_ptls_session) {
+        ngtcp2_crypto_picotls_deconfigure_session(&s->ptls_cctx);
+        s->has_ptls_session = 0;
+      }
       if (s->ptls_cctx.ptls) {
         ptls_free(s->ptls_cctx.ptls);
         s->ptls_cctx.ptls = NULL;
       }
       ngtcp2_crypto_picotls_deinit(&s->ptls_cctx);
+      s->has_ptls = 0;
     }
 #endif
     if (s->udp_fd != NGH3_INVALID_SOCK) {
@@ -1470,6 +1502,21 @@ ngh3_real_free_sess_with_err(struct HttpTransportContext *ctx,
   }
   return primary_rc;
 }
+
+#if defined(CAH_NGTCP2_HAVE_PICOTLS)
+/**
+ * @brief Void-returning CSPRNG trampoline matching
+ * `ptls_context_t.random_bytes` signature without function-pointer ABI casting.
+ * @param buf Destination byte buffer.
+ * @param len Byte count to fill.
+ */
+static void ngh3_ptls_random_bytes_cb(void *buf, size_t len) {
+  c_abstract_http_error_t rrc = c_abstract_http_random_bytes(buf, len);
+  if (rrc != C_ABSTRACT_HTTP_SUCCESS && buf && len > 0U) {
+    memset(buf, 0, len);
+  }
+}
+#endif
 
 /**
  * @brief Initialize TLS 1.3 native handle (`ossl` / `quictls` / `gnutls` /
@@ -1645,8 +1692,7 @@ ngh3_real_bind_tls13(struct ngh3_real_udp_sess *s, const struct HttpConfig *cfg,
   ngtcp2_crypto_picotls_ctx_init(&s->ptls_cctx);
   s->has_ptls = 1;
   memset(&s->ptls_ctx, 0, sizeof(s->ptls_ctx));
-  s->ptls_ctx.random_bytes =
-      (void (*)(void *, size_t))c_abstract_http_random_bytes;
+  s->ptls_ctx.random_bytes = ngh3_ptls_random_bytes_cb;
   s->ptls_ctx.get_time = &ptls_get_time;
   if (ngtcp2_crypto_picotls_configure_client_context(&s->ptls_ctx) != 0) {
     return C_ABSTRACT_HTTP_ERR_IO;
@@ -1655,10 +1701,13 @@ ngh3_real_bind_tls13(struct ngh3_real_udp_sess *s, const struct HttpConfig *cfg,
   if (!s->ptls_cctx.ptls) {
     return C_ABSTRACT_HTTP_ERR_NOMEM;
   }
+  memset(s->ptls_exts, 0, sizeof(s->ptls_exts));
+  s->ptls_cctx.handshake_properties.additional_extensions = s->ptls_exts;
   if (ngtcp2_crypto_picotls_configure_client_session(&s->ptls_cctx, s->qconn) !=
       0) {
     return C_ABSTRACT_HTTP_ERR_IO;
   }
+  s->has_ptls_session = 1;
   s->conn_ref.get_conn = ngh3_real_get_conn_cb;
   s->conn_ref.user_data = s;
   *ptls_get_data_ptr(s->ptls_cctx.ptls) = &s->conn_ref;
@@ -1701,6 +1750,9 @@ ngh3_real_verify_spki_pin(struct ngh3_real_udp_sess *s,
     spki_len = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(peer), &spki_der);
     X509_free(peer);
     if (spki_len <= 0 || !spki_der) {
+      if (spki_der) {
+        OPENSSL_free(spki_der);
+      }
       return C_ABSTRACT_HTTP_ERR_ACCES;
     }
     prc = c_abstract_http_verify_spki_pin_sha256(spki_der, (size_t)spki_len,
@@ -2607,6 +2659,8 @@ struct ngh3_multi_batch {
   int caller_loop;
   /** @brief Non-zero once `ngh3_multi_pump_cb` has begun executing */
   int pump_fired;
+  /** @brief Non-zero once `http_loop_stop` has been issued for `caller_loop` */
+  int loop_stopped;
   /** @brief First observed error */
   c_abstract_http_error_t first_err;
 };
@@ -2623,8 +2677,10 @@ ngh3_stop_batch_on_err(struct ModalityEventLoop *loop,
                        struct ngh3_multi_batch *b,
                        c_abstract_http_error_t err) {
   b->first_err = err;
-  if (b->caller_loop) {
-    c_abstract_http_error_t src = http_loop_stop(loop);
+  if (b->caller_loop && !b->loop_stopped) {
+    c_abstract_http_error_t src;
+    b->loop_stopped = 1;
+    src = http_loop_stop(loop);
     if (src != C_ABSTRACT_HTTP_SUCCESS) {
       return src;
     }
@@ -3082,7 +3138,8 @@ ngh3_multi_pump_cb(struct ModalityEventLoop *loop, int timer_id,
     }
   }
 
-  if (b->caller_loop) {
+  if (b->caller_loop && !b->loop_stopped) {
+    b->loop_stopped = 1;
     return http_loop_stop(loop);
   }
   return C_ABSTRACT_HTTP_SUCCESS;

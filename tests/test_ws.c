@@ -3273,6 +3273,19 @@ TEST test_ws_upgraded_socket_event_loop(void) {
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_ws_free(&req));
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
 
+    srv.mode = 10;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              abstract_http_thread_pool_push(pool, ws_test_srv_task, &srv));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_strdup(url, &dup_url));
+    req.url = dup_url;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_ws_async_connect(&client, &req, NULL, NULL, NULL,
+                                               NULL));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_ws_close(&req, 1000));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_ws_free(&req));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
+
     srv.mode = 8;
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
               abstract_http_thread_pool_push(pool, ws_test_srv_task, &srv));

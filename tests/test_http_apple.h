@@ -2539,6 +2539,104 @@ TEST test_apple_tls_ca_mtls_and_spki_pinning(void) {
         c_abstract_http_test_apple_tls_challenge(NULL, 6, NULL, 0, NULL, NULL));
   }
 
+  /* Regression tests for invalid UTF-8 proxy host, send_multi NULL future,
+   * and CFStream header/OOM cleanup */
+  {
+    struct HttpTransportContext *c_reg = NULL;
+    struct HttpConfig pcfg;
+    struct HttpRequest r_reg;
+    struct HttpResponse *res_reg = NULL;
+    struct HttpMultiRequest mm;
+    struct HttpFuture mf;
+    struct HttpFuture *mfuts[1];
+    struct ModalityEventLoop *mloop = NULL;
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_apple_context_init(&c_reg));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_init(&pcfg));
+    pcfg.proxy_url = (char *)"http://\xff\xfe:8080";
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_apple_config_apply(c_reg, &pcfg));
+    pcfg.proxy_url = NULL;
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&r_reg));
+    r_reg.url = (char *)"http://127.0.0.1:8080/ok";
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_apple_set_use_nsurlsession(c_reg, 1));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              http_apple_send(c_reg, &r_reg, &res_reg));
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_init(&mm));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&mm, &r_reg));
+    mfuts[0] = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              http_apple_send_multi(c_reg, NULL, &mm, mfuts));
+
+#if TEST_APPLE_HAVE_CFSTREAM
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_free(&pcfg));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_init(&pcfg));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_apple_config_apply(c_reg, &pcfg));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_apple_set_use_nsurlsession(c_reg, 0));
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_headers_add(&r_reg.headers, "\xff\xfe", "ok"));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              http_apple_send(c_reg, &r_reg, &res_reg));
+
+    mfuts[0] = &mf;
+    g_mock_pthread_create_sync = 1;
+    memset(&mf, 0, sizeof(mf));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_apple_send_multi(c_reg, NULL, &mm, mfuts));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, mf.error_code);
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_headers_free(&r_reg.headers));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_headers_init(&r_reg.headers));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_headers_add(&r_reg.headers, "X-Valid", "\xff\xfe"));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+              http_apple_send(c_reg, &r_reg, &res_reg));
+
+    memset(&mf, 0, sizeof(mf));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_apple_send_multi(c_reg, NULL, &mm, mfuts));
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL, mf.error_code);
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_init(&mloop));
+    memset(&mf, 0, sizeof(mf));
+    g_mock_alloc_fail = 1;
+    g_mock_alloc_count = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_apple_send_multi(c_reg, mloop, &mm, mfuts));
+    g_mock_alloc_fail = 0;
+    g_mock_alloc_count = 0;
+    ASSERT_EQ(1, mf.is_ready);
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, mf.error_code);
+
+    memset(&mf, 0, sizeof(mf));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_test_set_loop_op_fail(3, 0));
+    g_mock_alloc_fail = 1;
+    g_mock_alloc_count = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              http_apple_send_multi(c_reg, mloop, &mm, mfuts));
+    g_mock_alloc_fail = 0;
+    g_mock_alloc_count = 0;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_test_set_loop_op_fail(0, 0));
+    g_mock_pthread_create_sync = 0;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(mloop));
+#else
+    (void)mf;
+    (void)mloop;
+#endif
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&mm));
+    r_reg.url = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&r_reg));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_config_free(&pcfg));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_apple_context_free(c_reg));
+  }
+
   cfg.ca_path = NULL;
   cfg.ca_buffer = NULL;
   cfg.ca_buffer_len = 0;

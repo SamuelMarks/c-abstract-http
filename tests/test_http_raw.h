@@ -3057,6 +3057,16 @@ TEST test_http_raw_keep_alive_pool(void) {
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_raw_send(tctx, &req, &res));
     g_mock_time_fail = 0;
 
+    /* 1b. http_raw_config_apply clears pool on TLS/keep-alive change and
+     * percolates close_fail */
+    cfg.keep_alive_enabled = 0;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_raw_config_apply(tctx, &cfg));
+    cfg.keep_alive_enabled = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_send(tctx, &req, &res));
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
+    free(res);
+    res = NULL;
+
     /* 2. Both initial write AND redial retry write fail on reused socket */
     g_mock_raw_send_fail = 1;
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_raw_send(tctx, &req, &res));

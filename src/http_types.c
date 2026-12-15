@@ -2793,6 +2793,7 @@ NO_DISCARD c_abstract_http_error_t http_oauth2_build_authorization_url(
 
   if (!auth_endpoint || !client_id || !response_type || !out_url)
     return C_ABSTRACT_HTTP_ERR_INVAL;
+  *out_url = NULL;
 
   has_query = (strchr(auth_endpoint, '?') != NULL) ? 1 : 0;
 
@@ -2825,16 +2826,14 @@ NO_DISCARD c_abstract_http_error_t http_oauth2_build_authorization_url(
   p += 14;
   rc = urlencode_append(&p, response_type);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(url);
-    return rc;
+    goto cleanup;
   }
 
   memcpy(p, "&client_id=", 11);
   p += 11;
   rc = urlencode_append(&p, client_id);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    free(url);
-    return rc;
+    goto cleanup;
   }
 
   if (redirect_uri) {
@@ -2842,8 +2841,7 @@ NO_DISCARD c_abstract_http_error_t http_oauth2_build_authorization_url(
     p += 14;
     rc = urlencode_append(&p, redirect_uri);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(url);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2852,8 +2850,7 @@ NO_DISCARD c_abstract_http_error_t http_oauth2_build_authorization_url(
     p += 7;
     rc = urlencode_append(&p, scope);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(url);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2862,8 +2859,7 @@ NO_DISCARD c_abstract_http_error_t http_oauth2_build_authorization_url(
     p += 7;
     rc = urlencode_append(&p, state);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(url);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2872,8 +2868,7 @@ NO_DISCARD c_abstract_http_error_t http_oauth2_build_authorization_url(
     p += 16;
     rc = urlencode_append(&p, code_challenge);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(url);
-      return rc;
+      goto cleanup;
     }
   }
 
@@ -2882,15 +2877,18 @@ NO_DISCARD c_abstract_http_error_t http_oauth2_build_authorization_url(
     p += 23;
     rc = urlencode_append(&p, code_challenge_method);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(url);
-      return rc;
+      goto cleanup;
     }
   }
 
   *p = '\0';
   *out_url = url;
+  url = NULL;
+  rc = C_ABSTRACT_HTTP_SUCCESS;
 
-  return C_ABSTRACT_HTTP_SUCCESS;
+cleanup:
+  free(url);
+  return rc;
 }
 
 #if defined(_WIN32)
@@ -3390,10 +3388,9 @@ http_response_free(struct HttpResponse *res) {
 #endif
   if (!res)
     return C_ABSTRACT_HTTP_SUCCESS;
-  if (res->body) {
-    free(res->body);
-    res->body = NULL;
-  }
+  free(res->body);
+  res->body = NULL;
+  res->body_len = 0;
   {
     c_abstract_http_error_t rch = http_headers_free(&res->headers);
     if (rch != C_ABSTRACT_HTTP_SUCCESS)
@@ -3886,10 +3883,10 @@ multi_dispatch_slot_send(struct HttpClient *client, struct HttpRequest *req,
 }
 
 /**
- * @brief Complete an `HttpFuture` slot and optionally propagate request
- * failure.
+ * @brief Complete an `HttpFuture` slot (freeing `res` if `req_rc != SUCCESS`)
+ * and optionally propagate request failure.
  * @param future Target future slot.
- * @param res Resulting response pointer (NULL on error).
+ * @param res Resulting response pointer (freed on error).
  * @param req_rc Request execution status enum.
  * @param fail_fast Non-zero to return `req_rc` when `req_rc != SUCCESS`.
  * @return C_ABSTRACT_HTTP_SUCCESS or synchronization/request error enum.
@@ -3898,6 +3895,15 @@ NO_DISCARD static c_abstract_http_error_t
 multi_complete_slot_checked(struct HttpFuture *future, struct HttpResponse *res,
                             c_abstract_http_error_t req_rc, int fail_fast) {
   c_abstract_http_error_t slot_rc;
+  if (req_rc != C_ABSTRACT_HTTP_SUCCESS && res) {
+    c_abstract_http_error_t r_rc = http_response_free(res);
+    if (r_rc != C_ABSTRACT_HTTP_SUCCESS) {
+      free(res);
+      return http_future_complete_slot(future, NULL, r_rc);
+    }
+    free(res);
+    res = NULL;
+  }
   slot_rc = http_future_complete_slot(future, res, req_rc);
   if (slot_rc != C_ABSTRACT_HTTP_SUCCESS) {
     return slot_rc;
@@ -4116,13 +4122,19 @@ multi_run_thread_pool(struct HttpClient *client,
       c_abstract_http_error_t w_rc;
       a_rc = multi_pool_abort_unpushed(&barrier, num_requests - pushed);
       if (a_rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return multi_pool_cleanup(&barrier, items, a_rc);
+        if (pushed == 0) {
+          return multi_pool_cleanup(&barrier, items, a_rc);
+        }
+        goto wait_aborted_pool;
       }
+    wait_aborted_pool:;
       w_rc = multi_pool_wait_barrier(&barrier);
       if (w_rc != C_ABSTRACT_HTTP_SUCCESS) {
-        return multi_pool_cleanup(&barrier, items, w_rc);
+        return multi_pool_cleanup(
+            &barrier, items, (C_ABSTRACT_HTTP_SUCCESS != a_rc) ? a_rc : w_rc);
       }
-      return multi_pool_cleanup(&barrier, items, rc);
+      return multi_pool_cleanup(&barrier, items,
+                                (C_ABSTRACT_HTTP_SUCCESS != a_rc) ? a_rc : rc);
     }
     pushed++;
   }
@@ -4356,17 +4368,7 @@ cleanup:
 NO_DISCARD static c_abstract_http_error_t
 multi_ipc_finish_slot(struct HttpResponse *res, struct HttpFuture *future,
                       c_abstract_http_error_t status) {
-  if (status != C_ABSTRACT_HTTP_SUCCESS && res) {
-    c_abstract_http_error_t r_rc;
-    r_rc = http_response_free(res);
-    if (r_rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(res);
-      return http_future_complete_slot(future, NULL, r_rc);
-    }
-    free(res);
-    res = NULL;
-  }
-  return http_future_complete_slot(future, res, status);
+  return multi_complete_slot_checked(future, res, status, 0);
 }
 
 /**
@@ -4588,6 +4590,10 @@ NO_DISCARD c_abstract_http_error_t http_client_send_multi(
   for (i = 0; i < num_requests; ++i) {
     rc = http_multi_request_add(&multi, requests[i]);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      goto cleanup_multi;
+    }
+    if (!futures[i]) {
+      rc = C_ABSTRACT_HTTP_ERR_INVAL;
       goto cleanup_multi;
     }
   }

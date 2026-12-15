@@ -40,6 +40,25 @@
 #endif
 /* clang-format on */
 
+#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
+    defined(C_ABSTRACT_HTTP_HAVE_REAL_LSQUIC)
+#if defined(_WIN32)
+/** @brief Platform UDP socket descriptor type */
+typedef SOCKET lsq_udp_sock_t;
+/** @brief Invalid UDP socket sentinel */
+#define LSQ_INVALID_SOCK INVALID_SOCKET
+/** @brief Close UDP socket descriptor */
+#define LSQ_CLOSE_SOCK(s) closesocket(s)
+#else
+/** @brief Platform UDP socket descriptor type */
+typedef int lsq_udp_sock_t;
+/** @brief Invalid UDP socket sentinel */
+#define LSQ_INVALID_SOCK (-1)
+/** @brief Close UDP socket descriptor */
+#define LSQ_CLOSE_SOCK(s) close(s)
+#endif
+#endif
+
 /** @brief Reference count for lsquic global initialization */
 static int g_lsquic_init_count = 0;
 
@@ -102,7 +121,9 @@ struct HttpTransportContext {
 #if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
     defined(C_ABSTRACT_HTTP_HAVE_REAL_LSQUIC)
   /** @brief Active UDP socket descriptor during QUIC dispatch */
-  int udp_fd;
+  lsq_udp_sock_t udp_fd;
+  /** @brief Non-zero once lsq_cb_on_conn_closed fires for active connection */
+  int active_conn_closed;
 #endif
   /** @brief Configuration struct */
   struct HttpConfig config;
@@ -1002,7 +1023,18 @@ static lsquic_conn_ctx_t *lsq_cb_on_new_conn(void *stream_if_ctx,
  * @brief LiteSpeed QUIC C-API connection-closed callback trampoline.
  * @param c Connection handle.
  */
-static void lsq_cb_on_conn_closed(lsquic_conn_t *c) { (void)c; }
+static void lsq_cb_on_conn_closed(lsquic_conn_t *c) {
+#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
+    defined(C_ABSTRACT_HTTP_HAVE_REAL_LSQUIC)
+  struct HttpTransportContext *ctx =
+      (struct HttpTransportContext *)lsquic_conn_get_ctx(c);
+  if (ctx) {
+    ctx->active_conn_closed = 1;
+  }
+#else
+  (void)c;
+#endif
+}
 
 /**
  * @brief Dispatch an enum-returning lsquic helper inside a pointer C-ABI
@@ -1118,7 +1150,7 @@ static int lsq_packets_out_cb(void *packets_out_ctx,
   struct HttpTransportContext *ctx =
       (struct HttpTransportContext *)packets_out_ctx;
   unsigned n;
-  if (!ctx || ctx->udp_fd < 0) {
+  if (!ctx || ctx->udp_fd == LSQ_INVALID_SOCK) {
     return -1;
   }
   for (n = 0; n < n_specs; ++n) {
@@ -1182,7 +1214,7 @@ http_lsquic_context_init(struct HttpTransportContext **ctx) {
   eapi.ea_stream_if_ctx = c;
 #if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
     defined(C_ABSTRACT_HTTP_HAVE_REAL_LSQUIC)
-  c->udp_fd = -1;
+  c->udp_fd = LSQ_INVALID_SOCK;
   eapi.ea_packets_out = lsq_packets_out_cb;
   eapi.ea_packets_out_ctx = c;
 #endif
@@ -1209,8 +1241,10 @@ http_lsquic_context_free(struct HttpTransportContext *ctx) {
   if (!ctx) {
     return C_ABSTRACT_HTTP_SUCCESS;
   }
-  lsquic_engine_destroy(ctx->engine);
-  ctx->engine = NULL;
+  if (ctx->engine) {
+    lsquic_engine_destroy(ctx->engine);
+    ctx->engine = NULL;
+  }
   free(ctx->proxy_host);
   ctx->proxy_host = NULL;
   rch = http_config_free(&ctx->config);
@@ -1503,7 +1537,7 @@ lsq_send_quic_once(struct HttpTransportContext *ctx,
   struct sockaddr_storage local_ss;
   socklen_t local_len = (socklen_t)sizeof(local_ss);
   char port_str[16];
-  int sfd = -1;
+  lsq_udp_sock_t sfd = LSQ_INVALID_SOCK;
   unsigned int elapsed = 0;
   unsigned int budget;
 #endif
@@ -1573,8 +1607,8 @@ lsq_send_quic_once(struct HttpTransportContext *ctx,
     rc = C_ABSTRACT_HTTP_ERR_HOSTUNREACH;
     goto cleanup;
   }
-  sfd = (int)socket(ai->ai_family, SOCK_DGRAM, 0);
-  if (sfd < 0) {
+  sfd = socket(ai->ai_family, SOCK_DGRAM, 0);
+  if (sfd == LSQ_INVALID_SOCK) {
     rc = C_ABSTRACT_HTTP_ERR_IO;
     goto cleanup;
   }
@@ -1586,6 +1620,7 @@ lsq_send_quic_once(struct HttpTransportContext *ctx,
     goto cleanup;
   }
   ctx->udp_fd = sfd;
+  ctx->active_conn_closed = 0;
   ctx->active_batch.streams = &st;
   ctx->active_batch.count = 1;
   ctx->active_batch.next_idx = 0;
@@ -1622,7 +1657,7 @@ lsq_send_quic_once(struct HttpTransportContext *ctx,
     FD_SET(sfd, &rfds);
     tv.tv_sec = diff_us / 1000000;
     tv.tv_usec = diff_us % 1000000;
-    sel = select(sfd + 1, &rfds, NULL, NULL, &tv);
+    sel = select((int)sfd + 1, &rfds, NULL, NULL, &tv);
     if (sel > 0 && FD_ISSET(sfd, &rfds)) {
       uint8_t rbuf[1500];
       struct sockaddr_storage peer_from;
@@ -1646,9 +1681,17 @@ lsq_send_quic_once(struct HttpTransportContext *ctx,
     }
   }
 
-  lsquic_conn_close(conn);
+  if (conn && !ctx->active_conn_closed) {
+    int drain_i;
+    lsquic_conn_close(conn);
+    for (drain_i = 0; drain_i < 16 && !ctx->active_conn_closed; ++drain_i) {
+      lsquic_engine_process_conns(ctx->engine);
+      if (lsquic_engine_has_unsent_packets(ctx->engine)) {
+        lsquic_engine_send_unsent_packets(ctx->engine);
+      }
+    }
+  }
   conn = NULL;
-  lsquic_engine_process_conns(ctx->engine);
   if (!st.done && st.err == C_ABSTRACT_HTTP_SUCCESS) {
     st.err = C_ABSTRACT_HTTP_ERR_TIMEOUT;
   }
@@ -1686,21 +1729,29 @@ lsq_send_quic_once(struct HttpTransportContext *ctx,
   }
 
 cleanup:;
-  ctx->active_batch.streams = NULL;
 #if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
     defined(C_ABSTRACT_HTTP_HAVE_REAL_LSQUIC)
-  ctx->udp_fd = -1;
-  if (sfd >= 0) {
-#if defined(_WIN32)
-    closesocket(sfd);
-#else
-    close(sfd);
-#endif
+  if (conn && !ctx->active_conn_closed) {
+    int drain_i;
+    lsquic_conn_close(conn);
+    for (drain_i = 0; drain_i < 16 && !ctx->active_conn_closed; ++drain_i) {
+      lsquic_engine_process_conns(ctx->engine);
+      if (lsquic_engine_has_unsent_packets(ctx->engine)) {
+        lsquic_engine_send_unsent_packets(ctx->engine);
+      }
+    }
+  }
+  ctx->udp_fd = LSQ_INVALID_SOCK;
+  if (sfd != LSQ_INVALID_SOCK) {
+    LSQ_CLOSE_SOCK(sfd);
   }
   if (ai) {
     freeaddrinfo(ai);
   }
 #endif
+  ctx->active_batch.streams = NULL;
+  ctx->active_batch.count = 0;
+  ctx->active_batch.next_idx = 0;
   free(scheme);
   free(host);
   free(path);
@@ -1834,6 +1885,8 @@ struct lsq_multi_batch {
   int caller_loop;
   /** @brief Non-zero once `lsq_multi_tick_cb` has begun executing */
   int tick_fired;
+  /** @brief Non-zero once `http_loop_stop` has been issued for `caller_loop` */
+  int loop_stopped;
   /** @brief First observed error */
   c_abstract_http_error_t first_err;
 };
@@ -1849,8 +1902,10 @@ NO_DISCARD static c_abstract_http_error_t
 lsq_stop_batch_on_err(struct ModalityEventLoop *loop, struct lsq_multi_batch *b,
                       c_abstract_http_error_t err) {
   b->first_err = err;
-  if (b->caller_loop) {
-    c_abstract_http_error_t src = http_loop_stop(loop);
+  if (b->caller_loop && !b->loop_stopped) {
+    c_abstract_http_error_t src;
+    b->loop_stopped = 1;
+    src = http_loop_stop(loop);
     if (src != C_ABSTRACT_HTTP_SUCCESS) {
       b->first_err = src;
       return src;
@@ -2121,7 +2176,8 @@ lsq_multi_tick_cb(struct ModalityEventLoop *loop, int timer_id,
 #endif
   }
 
-  if (b->caller_loop) {
+  if (b->caller_loop && !b->loop_stopped) {
+    b->loop_stopped = 1;
     return http_loop_stop(loop);
   }
   return C_ABSTRACT_HTTP_SUCCESS;

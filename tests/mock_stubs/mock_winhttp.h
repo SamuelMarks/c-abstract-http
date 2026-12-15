@@ -402,6 +402,9 @@ static BOOL WinHttpSendRequest(HINTERNET hRequest, const wchar_t *lpszHeaders,
   if (g_mock_winhttp_send_request_fail == 2) {
     return 0;
   }
+  if (g_mock_winhttp_send_request_fail == 3) {
+    return 1;
+  }
   if (g_mock_winhttp_send_request_fail) {
     if (hRequest == (HINTERNET)(size_t)203 && s_mock_winhttp_status_cb &&
         dwContext != 0) {

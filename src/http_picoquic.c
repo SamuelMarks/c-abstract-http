@@ -13,6 +13,7 @@
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
+/** @brief Exclude rarely-used APIs from Win32 headers */
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
@@ -1261,6 +1262,25 @@ pq_submit_stream_frames(picoquic_cnx_t *cnx, const struct HttpRequest *req,
   }
 }
 
+#if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
+    defined(C_ABSTRACT_HTTP_HAVE_REAL_PICOQUIC)
+#if defined(_WIN32)
+/** @brief Platform UDP socket descriptor type */
+typedef SOCKET pq_udp_sock_t;
+/** @brief Invalid UDP socket sentinel */
+#define PQ_INVALID_SOCK INVALID_SOCKET
+/** @brief Close UDP socket descriptor */
+#define PQ_CLOSE_SOCK(s) closesocket(s)
+#else
+/** @brief Platform UDP socket descriptor type */
+typedef int pq_udp_sock_t;
+/** @brief Invalid UDP socket sentinel */
+#define PQ_INVALID_SOCK (-1)
+/** @brief Close UDP socket descriptor */
+#define PQ_CLOSE_SOCK(s) close(s)
+#endif
+#endif
+
 /**
  * @brief Execute a single HTTP/3 transaction over picoquic UDP QUIC.
  * @param ctx Transport context.
@@ -1288,7 +1308,7 @@ pq_send_quic_once(struct HttpTransportContext *ctx,
   struct sockaddr_storage local_ss;
   socklen_t local_len = (socklen_t)sizeof(local_ss);
   char port_str[16];
-  int sfd = -1;
+  pq_udp_sock_t sfd = PQ_INVALID_SOCK;
   uint64_t now_us;
   uint64_t deadline_us;
 #endif
@@ -1351,8 +1371,8 @@ pq_send_quic_once(struct HttpTransportContext *ctx,
     rc = C_ABSTRACT_HTTP_ERR_HOSTUNREACH;
     goto cleanup;
   }
-  sfd = (int)socket(ai->ai_family, SOCK_DGRAM, 0);
-  if (sfd < 0) {
+  sfd = socket(ai->ai_family, SOCK_DGRAM, 0);
+  if (sfd == PQ_INVALID_SOCK) {
     rc = C_ABSTRACT_HTTP_ERR_IO;
     goto cleanup;
   }
@@ -1422,7 +1442,7 @@ pq_send_quic_once(struct HttpTransportContext *ctx,
     FD_SET(sfd, &rfds);
     tv.tv_sec = (long)(delay_us / 1000000);
     tv.tv_usec = (int)(delay_us % 1000000);
-    sel = select(sfd + 1, &rfds, NULL, NULL, &tv);
+    sel = select((int)sfd + 1, &rfds, NULL, NULL, &tv);
     now_us = picoquic_current_time();
     if (sel > 0 && FD_ISSET(sfd, &rfds)) {
       uint8_t rbuf[1536];
@@ -1488,12 +1508,8 @@ cleanup:;
   }
 #if !defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                      \
     defined(C_ABSTRACT_HTTP_HAVE_REAL_PICOQUIC)
-  if (sfd >= 0) {
-#if defined(_WIN32)
-    closesocket(sfd);
-#else
-    close(sfd);
-#endif
+  if (sfd != PQ_INVALID_SOCK) {
+    PQ_CLOSE_SOCK(sfd);
   }
   if (ai) {
     freeaddrinfo(ai);
@@ -1608,8 +1624,13 @@ NO_DISCARD c_abstract_http_error_t http_picoquic_send_multi(
   c_abstract_http_error_t rc;
   cah_cppcheck_mut_ptr((void *)ctx);
 
-  if (!ctx || !multi || !futures) {
+  if (!ctx || !multi || !futures || (multi->count > 0 && !multi->requests)) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  for (i = 0; i < multi->count; i++) {
+    if (!futures[i]) {
+      return C_ABSTRACT_HTTP_ERR_INVAL;
+    }
   }
 
   for (i = 0; i < multi->count; i++) {

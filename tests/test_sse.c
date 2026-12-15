@@ -2498,6 +2498,13 @@ TEST test_sse_incremental_on_chunk_and_async_loop(void) {
     g_mock_mutex_free_fail = 1;
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, c_abstract_http_sse_free(&req));
     g_mock_mutex_free_fail = 0;
+
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              c_abstract_http_sse_async_register(&ext_cli, &req, NULL, NULL,
+                                                 NULL, &tr));
+    g_mock_mutex_fail = 1;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, c_abstract_http_sse_free(&req));
+    g_mock_mutex_fail = 0;
     tr.attach_future_state = 0;
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(ext_cli.loop));
@@ -2566,14 +2573,15 @@ TEST test_sse_incremental_on_chunk_and_async_loop(void) {
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
               c_abstract_http_sse_async_register(&client, &req, NULL, NULL,
                                                  NULL, &tr));
+    ((struct sse_parser_ctx *)req.sse_ctx)->retry_ms = 2;
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_tick(client.loop));
     g_mock_alloc_fail = 1;
     g_mock_alloc_count = 0;
     {
       c_abstract_http_error_t lrc = http_loop_run(client.loop);
+      g_mock_alloc_fail = 0;
       ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, lrc);
     }
-    g_mock_alloc_fail = 0;
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, c_abstract_http_sse_free(&req));
 
     memset(&tr, 0, sizeof(tr));
@@ -2581,6 +2589,7 @@ TEST test_sse_incremental_on_chunk_and_async_loop(void) {
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
               c_abstract_http_sse_async_register(&client, &req, NULL, NULL,
                                                  NULL, &tr));
+    ((struct sse_parser_ctx *)req.sse_ctx)->retry_ms = 2;
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_tick(client.loop));
     tr.mode = 10; /* fail on reconnect start_attempt */
     ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_loop_run(client.loop));

@@ -196,6 +196,8 @@ http_libuv_context_free(struct HttpTransportContext *ctx) {
   return rc;
 }
 
+static int math_uv_opt_streq(const char *a, const char *b);
+
 /* Apply configuration to the transport context. */
 NO_DISCARD c_abstract_http_error_t http_libuv_config_apply(
     struct HttpTransportContext *ctx, const struct HttpConfig *config) {
@@ -219,6 +221,22 @@ NO_DISCARD c_abstract_http_error_t http_libuv_config_apply(
       (!config->client_cert_path && config->client_key_path) ||
       (config->ca_buffer_len > 0 && !config->ca_buffer)) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+
+  if (!config->keep_alive_enabled ||
+      ctx->config.verify_peer != config->verify_peer ||
+      ctx->config.verify_host != config->verify_host ||
+      ctx->config.tls_version_mask != config->tls_version_mask ||
+      ctx->config.ca_buffer_len != config->ca_buffer_len ||
+      !math_uv_opt_streq(ctx->config.ca_path, config->ca_path) ||
+      !math_uv_opt_streq(ctx->config.client_cert_path,
+                         config->client_cert_path) ||
+      !math_uv_opt_streq(ctx->config.cert_pin_sha256,
+                         config->cert_pin_sha256)) {
+    rc = uv_pool_clear(ctx);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      return rc;
+    }
   }
 
   ctx->config.timeout_ms = config->timeout_ms;
@@ -340,12 +358,6 @@ NO_DISCARD c_abstract_http_error_t http_libuv_config_apply(
   ctx->config.keep_alive_enabled = config->keep_alive_enabled;
   ctx->config.keep_alive_idle_ms = config->keep_alive_idle_ms;
   ctx->config.max_idle_conns = config->max_idle_conns;
-  if (!config->keep_alive_enabled) {
-    rc = uv_pool_clear(ctx);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      return rc;
-    }
-  }
 
   LOG_DEBUG("http_libuv_config_apply: Success");
   return C_ABSTRACT_HTTP_SUCCESS;
@@ -1276,6 +1288,7 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_libuv_helpers(void) {
         g_mock_libuv_res_alloc_fail = 1;
       }
       uv_run(&st_alloc.loop, 0);
+      uv_loop_close(&st_alloc.loop);
       g_mock_libuv_alloc_fail = 0;
       g_mock_libuv_res_alloc_fail = 0;
       req.on_chunk = NULL;
@@ -2468,9 +2481,11 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
           strcmp(req->headers.headers[i].key, "cookie") == 0) {
         has_cookie = 1;
       }
-      if (state->req_len + hdr_len > req_cap) {
+      if (state->req_len + hdr_len + 64U > req_cap) {
         char *new_buf;
-        req_cap *= 2;
+        while (state->req_len + hdr_len + 64U > req_cap) {
+          req_cap *= 2;
+        }
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
         if (g_mock_libuv_headers_realloc_fail) {
           new_buf = NULL;
@@ -2507,9 +2522,9 @@ uv_arm_state_on_loop(struct HttpTransportContext *ctx, uv_loop_t *target_loop,
       }
       if (cookie_hdr) {
         size_t clen = strlen(cookie_hdr) + 12U;
-        if (state->req_len + clen > req_cap) {
+        if (state->req_len + clen + 64U > req_cap) {
           char *new_buf;
-          req_cap = (state->req_len + clen) * 2U;
+          req_cap = (state->req_len + clen + 64U) * 2U;
           new_buf = (char *)realloc(state->req_buf, req_cap);
           if (!new_buf) {
             free(cookie_hdr);
@@ -3052,6 +3067,7 @@ struct uv_multi_batch {
   struct uv_multi_slot *slots;       /**< Array of per-request slots */
   size_t count;                      /**< Total slot count */
   int caller_loop;                   /**< Non-zero when caller owns loop */
+  int pump_timer_id;                 /**< Active ModalityEventLoop timer ID */
   c_abstract_http_error_t first_err; /**< First error observed across batch */
 };
 
@@ -3109,6 +3125,7 @@ uv_pump_nowait_cb(struct ModalityEventLoop *loop, int timer_id,
   size_t pending = 0;
   (void)timer_id;
 
+  batch->pump_timer_id = 0;
   uv_run(&batch->uv_loop, UV_RUN_NOWAIT);
 
   for (i = 0; i < batch->count; ++i) {
@@ -3127,8 +3144,8 @@ uv_pump_nowait_cb(struct ModalityEventLoop *loop, int timer_id,
   }
 
   if (pending > 0) {
-    int next_id = 0;
-    return http_loop_add_timer(loop, 1, uv_pump_nowait_cb, batch, &next_id);
+    return http_loop_add_timer(loop, 1, uv_pump_nowait_cb, batch,
+                               &batch->pump_timer_id);
   }
   if (batch->caller_loop) {
     return http_loop_stop(loop);
@@ -3145,10 +3162,10 @@ uv_pump_nowait_cb(struct ModalityEventLoop *loop, int timer_id,
 NO_DISCARD static c_abstract_http_error_t
 uv_drive_multi_loop(struct ModalityEventLoop *active_loop,
                     struct uv_multi_batch *batch) {
-  int timer_id = 0;
   c_abstract_http_error_t rc;
 
-  rc = http_loop_add_timer(active_loop, 0, uv_pump_nowait_cb, batch, &timer_id);
+  rc = http_loop_add_timer(active_loop, 0, uv_pump_nowait_cb, batch,
+                           &batch->pump_timer_id);
   if (rc != C_ABSTRACT_HTTP_SUCCESS) {
     return rc;
   }
@@ -3183,22 +3200,44 @@ NO_DISCARD static c_abstract_http_error_t uv_finish_multi_cleanup(
   uv_run(&batch->uv_loop, UV_RUN_DEFAULT);
   uv_loop_close(&batch->uv_loop);
   for (i = 0; i < count; ++i) {
-    if (!slots[i].settled && slots[i].res) {
-      struct HttpResponse *tmp_r = slots[i].res;
-      slots[i].res = NULL;
-      cleanup_err = http_response_free(tmp_r);
-      if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
-        primary_rc =
-            (primary_rc != C_ABSTRACT_HTTP_SUCCESS) ? primary_rc : cleanup_err;
-        goto uv_slot_free_res_ptr;
+    if (!slots[i].settled) {
+      if (slots[i].res) {
+        struct HttpResponse *tmp_r = slots[i].res;
+        slots[i].res = NULL;
+        cleanup_err = http_response_free(tmp_r);
+        if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
+          primary_rc = cleanup_err;
+          goto uv_slot_free_res_ptr;
+        }
+      uv_slot_free_res_ptr:;
+        free(tmp_r);
       }
-    uv_slot_free_res_ptr:;
-      free(tmp_r);
+      if (slots[i].future) {
+        slots[i].future->response = NULL;
+        slots[i].future->error_code =
+            (int)((primary_rc != C_ABSTRACT_HTTP_SUCCESS)
+                      ? primary_rc
+                      : C_ABSTRACT_HTTP_ERR_CANCELED);
+        slots[i].future->is_ready = 1;
+      }
+      slots[i].settled = 1;
     }
     free(slots[i].st.req_buf);
     free(slots[i].st.res_buf);
   }
   free(slots);
+
+  if (caller_loop && batch->pump_timer_id > 0) {
+    int tid = batch->pump_timer_id;
+    batch->pump_timer_id = 0;
+    cleanup_err = http_loop_cancel_timer(caller_loop, tid);
+    if (cleanup_err != C_ABSTRACT_HTTP_SUCCESS) {
+      primary_rc = cleanup_err;
+      goto uv_finish_loop_state;
+    }
+  }
+
+uv_finish_loop_state:;
 
   if (owned_loop) {
     cleanup_err = http_loop_free(owned_loop);

@@ -27,6 +27,52 @@ extern "C" {
 #include "mock_alloc.h"
 /* clang-format on */
 
+/**
+ * @brief External event-loop add_timer hook assigning synthetic timer ID 77.
+ * @param ctx External context.
+ * @param timeout_ms Timeout in ms.
+ * @param cb Timer callback.
+ * @param user_data Callback context.
+ * @param out_timer_id Output timer ID.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
+NO_DISCARD static c_abstract_http_error_t
+soup_test_ext_add_timer(void *ctx, long timeout_ms, http_timer_cb cb,
+                        void *user_data, int *out_timer_id) {
+  (void)ctx;
+  (void)timeout_ms;
+  (void)cb;
+  (void)user_data;
+  if (out_timer_id) {
+    *out_timer_id = 77;
+  }
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
+/**
+ * @brief External event-loop cancel_timer hook controlled by integer flag.
+ * @param ctx Pointer to int fail flag.
+ * @param timer_id Timer ID to cancel.
+ * @return C_ABSTRACT_HTTP_SUCCESS or C_ABSTRACT_HTTP_ERR_IO.
+ */
+NO_DISCARD static c_abstract_http_error_t
+soup_test_ext_cancel_timer(void *ctx, int timer_id) {
+  int *fail_cancel = (int *)ctx;
+  (void)timer_id;
+  return (fail_cancel && *fail_cancel) ? C_ABSTRACT_HTTP_ERR_IO
+                                       : C_ABSTRACT_HTTP_SUCCESS;
+}
+
+/**
+ * @brief External event-loop wakeup no-op hook.
+ * @param ctx External context.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
+NO_DISCARD static c_abstract_http_error_t soup_test_ext_wakeup_ok(void *ctx) {
+  (void)ctx;
+  return C_ABSTRACT_HTTP_SUCCESS;
+}
+
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
 NO_DISCARD extern c_abstract_http_error_t
 c_abstract_http_test_libsoup3_method_str(enum HttpMethod method,
@@ -1150,6 +1196,63 @@ TEST test_libsoup3_spki_cookies_and_expected_len(void) {
 
     r_oom.url = NULL;
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&r_oom));
+
+    /* g_bytes_new / g_byte_array_new / g_byte_array_free_to_bytes NULL guards
+     * + external caller_loop active_timer_id cancellation */
+    {
+      struct HttpRequest rb;
+      struct ModalityEventLoop *eloop = NULL;
+      struct HttpLoopHooks lhooks;
+      struct HttpMultiRequest mm;
+      struct HttpFuture mf;
+      struct HttpFuture *mfuts[1];
+      int cancel_fail = 0;
+
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&rb));
+      rb.url = (char *)"http://127.0.0.1:8080/ok";
+      rb.body = (void *)"xyz";
+      rb.body_len = 3;
+      g_mock_libsoup3_msg_new_fail = 3;
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, http_libsoup3_send(ctx, &rb, &res));
+      g_mock_libsoup3_msg_new_fail = 0;
+
+      rb.body = NULL;
+      rb.body_len = 0;
+      up_st.pos = 0;
+      rb.read_chunk = libsoup3_mock_upload_cb;
+      rb.read_chunk_user_data = &up_st;
+      g_mock_libsoup3_msg_new_fail = 4;
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, http_libsoup3_send(ctx, &rb, &res));
+      up_st.pos = 0;
+      g_mock_libsoup3_msg_new_fail = 5;
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOMEM, http_libsoup3_send(ctx, &rb, &res));
+      g_mock_libsoup3_msg_new_fail = 0;
+      rb.read_chunk = NULL;
+
+      memset(&lhooks, 0, sizeof(lhooks));
+      lhooks.external_context = &cancel_fail;
+      lhooks.add_timer = soup_test_ext_add_timer;
+      lhooks.cancel_timer = soup_test_ext_cancel_timer;
+      lhooks.wakeup = soup_test_ext_wakeup_ok;
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                http_loop_init_external(&eloop, &lhooks));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_init(&mm));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&mm, &rb));
+      mfuts[0] = &mf;
+
+      memset(&mf, 0, sizeof(mf));
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_NOTSUP,
+                http_libsoup3_send_multi(ctx, eloop, &mm, mfuts));
+      cancel_fail = 1;
+      memset(&mf, 0, sizeof(mf));
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+                http_libsoup3_send_multi(ctx, eloop, &mm, mfuts));
+
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&mm));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_free(eloop));
+      rb.url = NULL;
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&rb));
+    }
   }
 #endif
 

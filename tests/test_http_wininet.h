@@ -1584,6 +1584,64 @@ TEST test_wininet_protocol_user_agent_and_send_multi(void) {
       ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
                 http_wininet_send_multi(ctx, loop, &multi, futs));
       g_mock_wininet_send_request_fail = 0;
+
+      /* send_multi NULL future + active slots abort on mid-batch failure &
+       * context_free */
+      {
+        struct HttpTransportContext *c3 = NULL;
+        struct HttpMultiRequest m3;
+        struct HttpRequest r_bad;
+        struct HttpFuture f3;
+        struct HttpFuture *futs3[3];
+        struct HttpFuture *null_futs[2];
+
+        null_futs[0] = &f1;
+        null_futs[1] = NULL;
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+                  http_wininet_send_multi(ctx, loop, &multi, null_futs));
+
+        memset(&r_bad, 0, sizeof(r_bad));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_init(&m3));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&m3, &r1));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&m3, &r_bad));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_add(&m3, &r2));
+        futs3[0] = &f1;
+        futs3[1] = &f2;
+        futs3[2] = &f3;
+
+        memset(&f1, 0, sizeof(f1));
+        memset(&f2, 0, sizeof(f2));
+        memset(&f3, 0, sizeof(f3));
+        g_mock_wininet_send_request_fail = 4;
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
+                  http_wininet_send_multi(ctx, loop, &m3, futs3));
+        ASSERT_EQ(1, f1.is_ready);
+        ASSERT_EQ(1, f2.is_ready);
+        ASSERT_EQ(1, f3.is_ready);
+
+        memset(&f1, 0, sizeof(f1));
+        memset(&f2, 0, sizeof(f2));
+        memset(&f3, 0, sizeof(f3));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  c_abstract_http_test_set_loop_op_fail(3, 0));
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO,
+                  http_wininet_send_multi(ctx, loop, &m3, futs3));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  c_abstract_http_test_set_loop_op_fail(0, 0));
+
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_wininet_context_init(&c3));
+        memset(&f1, 0, sizeof(f1));
+        memset(&f2, 0, sizeof(f2));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  http_wininet_send_multi(c3, loop, &multi, futs));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  c_abstract_http_test_set_loop_op_fail(3, 0));
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_wininet_context_free(c3));
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+                  c_abstract_http_test_set_loop_op_fail(0, 0));
+        g_mock_wininet_send_request_fail = 0;
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_multi_request_free(&m3));
+      }
     }
   }
 

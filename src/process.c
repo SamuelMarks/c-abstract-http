@@ -434,6 +434,7 @@ struct AbstractHttpProcess {
 NO_DISCARD c_abstract_http_error_t
 abstract_http_ipc_pipe_init(struct AbstractHttpIpcPipe *p) {
   int fd[2];
+  int i;
   LOG_DEBUG("abstract_http_ipc_pipe_init: Entering");
   if (!p) {
     LOG_DEBUG("abstract_http_ipc_pipe_init: Error EINVAL");
@@ -443,15 +444,35 @@ abstract_http_ipc_pipe_init(struct AbstractHttpIpcPipe *p) {
     LOG_DEBUG("abstract_http_ipc_pipe_init: Error EIO (pipe failed)");
     return C_ABSTRACT_HTTP_ERR_IO;
   }
-  if (fd[0] == 0) {
-    int nfd = dup(fd[0]);
-    close(fd[0]);
-    fd[0] = nfd;
+  for (i = 0; i < 2; ++i) {
+    if (fd[i] == 0) {
+      int nfd;
+#if defined(C_ABSTRACT_HTTP_TEST_OOM)
+      if (g_mock_write_partial == 3) {
+        g_mock_write_partial = 0;
+        nfd = -1;
+      } else
+#endif
+      {
+        nfd = dup(fd[i]);
+      }
+      if (nfd < 0) {
+        goto cleanup;
+      }
+      close(fd[i]);
+      fd[i] = nfd;
+    }
   }
   p->read_handle = (void *)(size_t)fd[0];
   p->write_handle = (void *)(size_t)fd[1];
   LOG_DEBUG("abstract_http_ipc_pipe_init: Success");
   return C_ABSTRACT_HTTP_SUCCESS;
+
+cleanup:
+  close(fd[0]);
+  close(fd[1]);
+  LOG_DEBUG("abstract_http_ipc_pipe_init: Error EIO (dup failed)");
+  return C_ABSTRACT_HTTP_ERR_IO;
 }
 
 NO_DISCARD c_abstract_http_error_t

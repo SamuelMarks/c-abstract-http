@@ -304,6 +304,22 @@ NO_DISCARD static c_abstract_http_error_t raw_copy_opt_str(char **dst,
   return c_abstract_http_strdup(src, dst);
 }
 
+/**
+ * @brief Compare two optional C strings for equality (NULL == NULL).
+ * @param a First optional string.
+ * @param b Second optional string.
+ * @return 1 if equal, 0 otherwise.
+ */
+static int math_raw_opt_streq(const char *a, const char *b) {
+  if (!a && !b) {
+    return 1;
+  }
+  if (!a || !b) {
+    return 0;
+  }
+  return strcmp(a, b) == 0 ? 1 : 0;
+}
+
 NO_DISCARD c_abstract_http_error_t http_raw_config_apply(
     struct HttpTransportContext *ctx, const struct HttpConfig *config) {
   struct RawCtx *c = (struct RawCtx *)ctx;
@@ -331,6 +347,21 @@ NO_DISCARD c_abstract_http_error_t http_raw_config_apply(
       (!config->client_cert_path && config->client_key_path) ||
       (config->ca_buffer_len > 0 && !config->ca_buffer)) {
     return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+
+  if (!config->keep_alive_enabled ||
+      c->config.verify_peer != (config->verify_peer ? 1 : 0) ||
+      c->config.verify_host != (config->verify_host ? 1 : 0) ||
+      c->config.tls_version_mask != config->tls_version_mask ||
+      c->config.ca_buffer_len != config->ca_buffer_len ||
+      !math_raw_opt_streq(c->config.ca_path, config->ca_path) ||
+      !math_raw_opt_streq(c->config.client_cert_path,
+                          config->client_cert_path) ||
+      !math_raw_opt_streq(c->config.cert_pin_sha256, config->cert_pin_sha256)) {
+    rc = raw_pool_clear(c);
+    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+      return rc;
+    }
   }
 
   rc = raw_copy_opt_str(&c->config.user_agent, config->user_agent);
@@ -395,9 +426,6 @@ NO_DISCARD c_abstract_http_error_t http_raw_config_apply(
   c->config.keep_alive_enabled = config->keep_alive_enabled;
   c->config.keep_alive_idle_ms = config->keep_alive_idle_ms;
   c->config.max_idle_conns = config->max_idle_conns;
-  if (!config->keep_alive_enabled) {
-    return raw_pool_clear(c);
-  }
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
@@ -863,7 +891,7 @@ raw_resolve_addr(const char *host, int port, struct sockaddr_in *out_addr) {
     return C_ABSTRACT_HTTP_SUCCESS;
   }
   gai_rc = getaddrinfo(host, NULL, &hints, &ai_res);
-  if (gai_rc != 0) {
+  if (gai_rc != 0 || !ai_res) {
     return C_ABSTRACT_HTTP_ERR_IO;
   }
   memcpy(out_addr, ai_res->ai_addr, sizeof(struct sockaddr_in));
@@ -2090,22 +2118,6 @@ NO_DISCARD static c_abstract_http_error_t raw_pool_clear(struct RawCtx *c) {
 }
 
 /**
- * @brief Compare two optional C strings for equality (NULL == NULL).
- * @param a First optional string.
- * @param b Second optional string.
- * @return 1 if equal, 0 otherwise.
- */
-static int math_raw_opt_streq(const char *a, const char *b) {
-  if (!a && !b) {
-    return 1;
-  }
-  if (!a || !b) {
-    return 0;
-  }
-  return strcmp(a, b) == 0 ? 1 : 0;
-}
-
-/**
  * @brief Evict idle keep-alive connections from index @p start_idx preserving
  * @p primary_rc.
  * @param c Raw transport context.
@@ -2607,8 +2619,6 @@ after_initial_write:;
   if (!reused) {
     free(request_buf);
     request_buf = NULL;
-    free(proxy_host);
-    proxy_host = NULL;
   }
 
   new_res = (struct HttpResponse *)calloc(1, sizeof(struct HttpResponse));
@@ -2711,8 +2721,6 @@ after_initial_write:;
         goto cleanup;
       }
       conn_owned = 1;
-      free(proxy_host);
-      proxy_host = NULL;
       rc = raw_io_write_all(sock, tls_hooks, tls_sess, request_buf, req_len,
                             write_to);
       if (rc != C_ABSTRACT_HTTP_SUCCESS) {
@@ -2726,8 +2734,6 @@ after_initial_write:;
     if (request_buf) {
       free(request_buf);
       request_buf = NULL;
-      free(proxy_host);
-      proxy_host = NULL;
     }
 
     if (body_len + nr_bytes + 1 > body_cap
@@ -4470,7 +4476,6 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_raw_edges(int step) {
 
   if (step >= 9 && step <= 12) {
     int pipe_fds[2] = {-1, -1};
-    int saved_fd = -1;
 #if !defined(_WIN32)
     if (pipe(pipe_fds) == 0) {
       rc = http_loop_add_fd(loop, pipe_fds[0], HTTP_LOOP_READ, raw_sm_io_cb,
@@ -4499,10 +4504,9 @@ NO_DISCARD c_abstract_http_error_t c_abstract_http_test_raw_edges(int step) {
           &slot, &fut, loop, pipe_fds[0], pipe_fds[1],
           raw_sm_finish_slot(&slot, NULL, C_ABSTRACT_HTTP_SUCCESS));
     }
-    saved_fd = (int)slot.sock;
     slot.timer_id = (step == 11) ? 0 : 9999;
     return raw_edge_finish_step(
-        &slot, &fut, loop, saved_fd, pipe_fds[1],
+        &slot, &fut, loop, pipe_fds[0], pipe_fds[1],
         (step == 11) ? raw_sm_finish_slot(&slot, NULL, C_ABSTRACT_HTTP_SUCCESS)
                      : raw_sm_teardown_io(&slot));
   }
