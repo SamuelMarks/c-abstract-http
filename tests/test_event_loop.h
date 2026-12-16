@@ -1798,12 +1798,21 @@ TEST test_event_loop_fd_and_timer_rollback(void) {
   tloop = NULL;
 
   /* 6. Native mux wakeup-pipe registration failure closes kq_fd/epoll_fd */
+#if defined(__linux__) || (defined(__APPLE__) && defined(__MACH__)) ||         \
+    defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) ||     \
+    defined(__DragonFly__)
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
             c_abstract_http_test_set_native_mux_fail(2));
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_loop_init(&tloop));
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
             c_abstract_http_test_set_native_mux_fail(0));
   ASSERT_EQ(NULL, tloop);
+#else
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_native_mux_fail(2));
+  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+            c_abstract_http_test_set_native_mux_fail(0));
+#endif
   PASS();
 }
 #endif

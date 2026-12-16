@@ -2453,6 +2453,7 @@ typedef struct _CAH_SECPKG_STREAM_SIZES {
   unsigned long cbBlockSize;      /**< Cipher block size */
 } CAH_SECPKG_STREAM_SIZES;
 
+/** @cond INTERNAL */
 __declspec(dllimport) long __stdcall AcquireCredentialsHandleA(
     char *pszPrincipal, char *pszPackage, unsigned long fCredentialUse,
     void *pvLogonId, void *pAuthData, void *pGetKeyFn, void *pvGetKeyArgument,
@@ -2477,6 +2478,7 @@ __declspec(dllimport) long __stdcall EncryptMessage(
 __declspec(dllimport) long __stdcall DecryptMessage(
     CAH_SEC_HANDLE *phContext, CAH_SEC_BUFFER_DESC *pMessage,
     unsigned long MessageSeqNo, unsigned long *pfQOP);
+/** @endcond */
 
 /** @brief Windows Schannel concrete client TLS session state */
 struct cah_sch_session {

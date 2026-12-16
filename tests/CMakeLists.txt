@@ -18,8 +18,12 @@ endif()
 add_library(cah_greatest INTERFACE)
 target_include_directories(cah_greatest SYSTEM INTERFACE "${greatest_SOURCE_DIR}")
 
-if(NOT _CAH_IS_DOS AND NOT TARGET Threads::Threads)
-    find_package(Threads REQUIRED)
+set(_CAH_TEST_USE_THREADS FALSE)
+if(NOT _CAH_IS_DOS AND NOT WIN32 AND NOT EMSCRIPTEN)
+    if(NOT TARGET Threads::Threads)
+        find_package(Threads REQUIRED)
+    endif()
+    set(_CAH_TEST_USE_THREADS TRUE)
 endif()
 
 if(EMSCRIPTEN)
@@ -49,7 +53,7 @@ target_link_libraries(cah_test_deps INTERFACE
     cah_greatest
     $<$<BOOL:${_CAH_C89SU_TARGET}>:${_CAH_C89SU_TARGET}>
     $<$<BOOL:${_CAH_CFS_TARGET}>:${_CAH_CFS_TARGET}>
-    $<$<NOT:$<BOOL:${_CAH_IS_DOS}>>:Threads::Threads>
+    $<$<BOOL:${_CAH_TEST_USE_THREADS}>:Threads::Threads>
     $<$<BOOL:${WIN32}>:ws2_32>
 )
 

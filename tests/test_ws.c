@@ -3605,6 +3605,20 @@ ws_mock_tls_read(void *session, void *buf, size_t cap, size_t *out_n,
       }
       return C_ABSTRACT_HTTP_SUCCESS;
     }
+    if (s->ctl->read_mode == 6) {
+      unsigned char *b = (unsigned char *)buf;
+      if (cap >= 3) {
+        b[0] = 0x81U;
+        b[1] = 0x01U;
+        b[2] = 0x61U;
+        *out_n = 3;
+      }
+      return C_ABSTRACT_HTTP_SUCCESS;
+    }
+    if (s->ctl->read_mode == 7) {
+      *out_want = 1;
+      return C_ABSTRACT_HTTP_SUCCESS;
+    }
   }
 #if defined(_WIN32)
   n = recv((SOCKET)s->fd, (char *)buf, (int)cap, 0);
@@ -4015,6 +4029,17 @@ TEST test_ws_wss_tls_and_sync_upgraded_loop(void) {
      * read_mode=3 (twant=2) mods fd */
     ctl.write_mode = 0;
     ctl.read_mode = 3;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              cap_cb(ext_cli.loop,
+                     ((struct ws_stream_ctx *)req.ws_ctx)->upgraded_fd,
+                     HTTP_LOOP_READ, &req));
+    ctl.read_mode = 6;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
+              cap_cb(ext_cli.loop,
+                     ((struct ws_stream_ctx *)req.ws_ctx)->upgraded_fd,
+                     HTTP_LOOP_READ, &req));
+    ASSERT_EQ(1, tr.msg_count);
+    ctl.read_mode = 7;
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
               cap_cb(ext_cli.loop,
                      ((struct ws_stream_ctx *)req.ws_ctx)->upgraded_fd,

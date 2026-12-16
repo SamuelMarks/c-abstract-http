@@ -371,7 +371,12 @@ configure_file(
 add_library(cah_build_flags INTERFACE)
 
 if(_CAH_IS_MSVC_FRONTEND)
-    target_compile_options(cah_build_flags INTERFACE "/W4" "/WX")
+    target_compile_options(cah_build_flags INTERFACE
+        "/W4"
+        "/WX"
+        "$<$<VERSION_GREATER_EQUAL:$<C_COMPILER_VERSION>,17.0>:/sdl>"
+        "$<$<VERSION_GREATER_EQUAL:$<C_COMPILER_VERSION>,19.10>:/permissive->"
+    )
     if(NOT "${_CAH_RTC_FLAG}" STREQUAL "")
         target_compile_options(cah_build_flags INTERFACE "/Od" "${_CAH_RTC_FLAG}")
     endif()

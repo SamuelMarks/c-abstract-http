@@ -1720,7 +1720,7 @@ TEST test_wininet_utf8_and_async_timeouts(void) {
 
   {
     int cd;
-    for (cd = 2; cd <= 10; ++cd) {
+    for (cd = 2; cd <= 13; ++cd) {
       ASSERT_EQ(C_ABSTRACT_HTTP_ERR_INVAL,
                 c_abstract_http_test_wininet_slot_guard(cd));
     }

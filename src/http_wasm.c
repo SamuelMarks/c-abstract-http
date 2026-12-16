@@ -1085,11 +1085,13 @@ struct wasm_multi_slot {
 /**
  * @brief Unlink a completed async batch from its owning transport context.
  * @param batch Batch to unlink.
+ * @return C_ABSTRACT_HTTP_SUCCESS.
  */
-static void wasm_unlink_batch(struct wasm_multi_batch *batch) {
+NO_DISCARD static c_abstract_http_error_t
+wasm_unlink_batch(struct wasm_multi_batch *batch) {
   struct wasm_multi_batch **pp;
   if (!batch || !batch->mut_ctx) {
-    return;
+    return C_ABSTRACT_HTTP_SUCCESS;
   }
   pp = &batch->mut_ctx->active_batches;
   while (*pp) {
@@ -1100,6 +1102,7 @@ static void wasm_unlink_batch(struct wasm_multi_batch *batch) {
     }
     pp = &(*pp)->next;
   }
+  return C_ABSTRACT_HTTP_SUCCESS;
 }
 #endif
 
@@ -1182,7 +1185,12 @@ cleanup_slot_res:;
 maybe_free_wasm_batch:;
   if (batch->remaining == 0 && !batch->submitting) {
 #if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
-    wasm_unlink_batch(batch);
+    c_abstract_http_error_t urc = wasm_unlink_batch(batch);
+    if (urc != C_ABSTRACT_HTTP_SUCCESS) {
+      free(batch->slots);
+      free(batch);
+      return urc;
+    }
 #endif
     free(batch->slots);
     free(batch);

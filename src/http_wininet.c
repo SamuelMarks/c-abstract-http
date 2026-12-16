@@ -1471,9 +1471,15 @@ struct WinInetAsyncSlot {
 /**
  * @brief Unlink @p slot from `slot->ctx->active_slots`.
  * @param slot Slot to unlink.
+ * @return C_ABSTRACT_HTTP_SUCCESS, or C_ABSTRACT_HTTP_ERR_INVAL if invalid.
  */
-static void wininet_unlink_slot(struct WinInetAsyncSlot *slot) {
-  struct WinInetAsyncSlot **pp = &slot->ctx->active_slots;
+NO_DISCARD static c_abstract_http_error_t
+wininet_unlink_slot(struct WinInetAsyncSlot *slot) {
+  struct WinInetAsyncSlot **pp;
+  if (!slot || !slot->ctx) {
+    return C_ABSTRACT_HTTP_ERR_INVAL;
+  }
+  pp = &slot->ctx->active_slots;
   while (*pp) {
     if (*pp == slot) {
       *pp = slot->next;
@@ -1482,13 +1488,19 @@ static void wininet_unlink_slot(struct WinInetAsyncSlot *slot) {
     }
     pp = &(*pp)->next;
   }
+  return C_ABSTRACT_HTTP_SUCCESS;
 }
 
 /**
- * @brief Decrement reference count on @p slot and free when it reaches zero.
+ * @brief Decrement reference count on @p slot, free when zero, and forward
+ * @p status.
  * @param slot Non-NULL async slot.
+ * @param status Status enum to return.
+ * @return @p status unchanged.
  */
-static void wininet_slot_release(struct WinInetAsyncSlot *slot) {
+NO_DISCARD static c_abstract_http_error_t
+wininet_slot_release_with_rc(struct WinInetAsyncSlot *slot,
+                             c_abstract_http_error_t status) {
 #if defined(_WIN32) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
   if (InterlockedDecrement((LONG *)&slot->refcount) == 0) {
     free(slot);
@@ -1499,18 +1511,6 @@ static void wininet_slot_release(struct WinInetAsyncSlot *slot) {
     free(slot);
   }
 #endif
-}
-
-/**
- * @brief Release a reference on @p slot and forward @p status.
- * @param slot Non-NULL async slot.
- * @param status Status enum to return.
- * @return @p status unchanged.
- */
-NO_DISCARD static c_abstract_http_error_t
-wininet_slot_release_with_rc(struct WinInetAsyncSlot *slot,
-                             c_abstract_http_error_t status) {
-  wininet_slot_release(slot);
   return status;
 }
 
@@ -1525,7 +1525,10 @@ NO_DISCARD static c_abstract_http_error_t
 wininet_async_settle_and_free(struct WinInetAsyncSlot *slot,
                               struct HttpResponse *res,
                               c_abstract_http_error_t status) {
-  wininet_unlink_slot(slot);
+  c_abstract_http_error_t urc = wininet_unlink_slot(slot);
+  if (urc != C_ABSTRACT_HTTP_SUCCESS) {
+    return urc;
+  }
   if (slot->hAsyncRoot) {
     InternetSetStatusCallbackW(slot->hAsyncRoot, NULL);
   }
@@ -1550,12 +1553,10 @@ wininet_async_settle_and_free(struct WinInetAsyncSlot *slot,
   if (slot->loop) {
     c_abstract_http_error_t wrc = http_loop_wakeup(slot->loop);
     if (wrc != C_ABSTRACT_HTTP_SUCCESS) {
-      wininet_slot_release(slot);
-      return wrc;
+      return wininet_slot_release_with_rc(slot, wrc);
     }
   }
-  wininet_slot_release(slot);
-  return status;
+  return wininet_slot_release_with_rc(slot, status);
 }
 
 /**
@@ -1899,8 +1900,7 @@ NO_DISCARD static c_abstract_http_error_t wininet_submit_async_slot(
     return wininet_slot_release_with_rc(
         slot, wininet_async_finish_slot(slot, C_ABSTRACT_HTTP_ERR_IO));
   }
-  wininet_slot_release(slot);
-  return C_ABSTRACT_HTTP_SUCCESS;
+  return wininet_slot_release_with_rc(slot, C_ABSTRACT_HTTP_SUCCESS);
 
 cleanup:
   free(wUrl);
@@ -1990,6 +1990,10 @@ c_abstract_http_test_wininet_slot_guard(int mode) {
   if (mode == 0) {
     return wininet_async_finish_slot(NULL, C_ABSTRACT_HTTP_SUCCESS);
   }
+  if (mode == 12) {
+    memset(&dummy, 0, sizeof(dummy));
+    return wininet_async_settle_and_free(&dummy, NULL, C_ABSTRACT_HTTP_SUCCESS);
+  }
   if (mode >= 2 && mode <= 10) {
     wchar_t wbuf[8];
     char cbuf[8];
@@ -2023,14 +2027,20 @@ c_abstract_http_test_wininet_slot_guard(int mode) {
   {
     struct HttpTransportContext dctx;
     struct WinInetAsyncSlot s1;
+    c_abstract_http_error_t grc;
     memset(&dctx, 0, sizeof(dctx));
     memset(&s1, 0, sizeof(s1));
     memset(&dummy, 0, sizeof(dummy));
     dctx.active_slots = &s1;
     s1.ctx = &dctx;
     s1.next = &dummy;
-    dummy.ctx = &dctx;
-    wininet_unlink_slot(&dummy);
+    if (mode != 11) {
+      dummy.ctx = &dctx;
+    }
+    grc = wininet_unlink_slot(mode == 13 ? NULL : &dummy);
+    if (grc != C_ABSTRACT_HTTP_SUCCESS) {
+      return grc;
+    }
   }
   memset(&dummy, 0, sizeof(dummy));
   dummy.finished = 1;
