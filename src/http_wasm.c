@@ -1445,7 +1445,12 @@ NO_DISCARD c_abstract_http_error_t http_wasm_send_multi(
   batch->submitting = 0;
   if (batch->remaining == 0) {
 #if defined(__EMSCRIPTEN__) && !defined(C_ABSTRACT_HTTP_TEST_OOM)
-    wasm_unlink_batch(batch);
+    c_abstract_http_error_t urc = wasm_unlink_batch(batch);
+    if (urc != C_ABSTRACT_HTTP_SUCCESS) {
+      free(batch->slots);
+      free(batch);
+      return (first_err != C_ABSTRACT_HTTP_SUCCESS) ? first_err : urc;
+    }
 #endif
     free(batch->slots);
     free(batch);
