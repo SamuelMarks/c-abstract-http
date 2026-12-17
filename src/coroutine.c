@@ -961,7 +961,7 @@ abstract_http_coroutine_free(struct AbstractHttpCoroutine *co) {
 }
 
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-/** @brief Fault-injection flag for pthread_create failure tests */
+/* @brief Fault-injection flag for pthread_create failure tests */
 extern int g_mock_pthread_fail;
 /**
  * @brief Fault-injectable wrapper around pthread_create.

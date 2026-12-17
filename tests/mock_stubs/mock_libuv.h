@@ -27,6 +27,19 @@ extern "C" {
 #endif
 /* clang-format on */
 
+#ifndef CAH_MOCK_STUB_FN
+#if defined(__GNUC__) || defined(__clang__)
+/** @brief Unused-safe static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __attribute__((unused))
+#elif defined(_MSC_VER) || defined(__WATCOMC__)
+/** @brief Inline static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __inline
+#else
+/** @brief Fallback static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static
+#endif
+#endif
+
 extern int g_mock_libuv_global_init_fail;
 extern int g_mock_libuv_context_init_fail;
 extern int g_mock_libuv_config_init_fail;
@@ -148,14 +161,14 @@ struct uv_loop_s {
   size_t resolver_count;
 };
 
-static uv_buf_t uv_buf_init(char *base, unsigned int len) {
+CAH_MOCK_STUB_FN uv_buf_t uv_buf_init(char *base, unsigned int len) {
   uv_buf_t buf;
   buf.base = base;
   buf.len = (size_t)len;
   return buf;
 }
 
-static int uv_loop_init(uv_loop_t *loop) {
+CAH_MOCK_STUB_FN int uv_loop_init(uv_loop_t *loop) {
   if (g_mock_libuv_context_init_fail == 2) {
     return -1;
   }
@@ -163,18 +176,18 @@ static int uv_loop_init(uv_loop_t *loop) {
   return 0;
 }
 
-static int uv_loop_close(uv_loop_t *loop) {
+CAH_MOCK_STUB_FN int uv_loop_close(uv_loop_t *loop) {
   (void)loop;
   return 0;
 }
 
-static void uv_stop(uv_loop_t *loop) {
+CAH_MOCK_STUB_FN void uv_stop(uv_loop_t *loop) {
   if (loop) {
     loop->stop = 1;
   }
 }
 
-static int uv_tcp_init(uv_loop_t *loop, uv_tcp_t *tcp) {
+CAH_MOCK_STUB_FN int uv_tcp_init(uv_loop_t *loop, uv_tcp_t *tcp) {
   if (g_mock_libuv_context_init_fail == 3) {
     return -1;
   }
@@ -189,7 +202,7 @@ static int uv_tcp_init(uv_loop_t *loop, uv_tcp_t *tcp) {
   return 0;
 }
 
-static int uv_timer_init(uv_loop_t *loop, uv_timer_t *timer) {
+CAH_MOCK_STUB_FN int uv_timer_init(uv_loop_t *loop, uv_timer_t *timer) {
   if (g_mock_libuv_context_init_fail == 4) {
     return -1;
   }
@@ -198,8 +211,8 @@ static int uv_timer_init(uv_loop_t *loop, uv_timer_t *timer) {
   return 0;
 }
 
-static int uv_timer_start(uv_timer_t *timer, uv_timer_cb cb, uint64_t timeout,
-                          uint64_t repeat) {
+CAH_MOCK_STUB_FN int uv_timer_start(uv_timer_t *timer, uv_timer_cb cb,
+                                    uint64_t timeout, uint64_t repeat) {
   (void)timeout;
   (void)repeat;
   if (g_mock_libuv_context_init_fail == 5) {
@@ -210,37 +223,38 @@ static int uv_timer_start(uv_timer_t *timer, uv_timer_cb cb, uint64_t timeout,
   return 0;
 }
 
-static int uv_timer_stop(uv_timer_t *timer) {
+CAH_MOCK_STUB_FN int uv_timer_stop(uv_timer_t *timer) {
   timer->active = 0;
   return 0;
 }
 
-static void uv_close(uv_handle_t *handle, uv_close_cb close_cb) {
+CAH_MOCK_STUB_FN void uv_close(uv_handle_t *handle, uv_close_cb close_cb) {
   handle->is_closing = 1;
   close_cb(handle);
 }
 
-static int uv_is_closing(const uv_handle_t *handle) {
+CAH_MOCK_STUB_FN int uv_is_closing(const uv_handle_t *handle) {
   return handle->is_closing;
 }
 
-static int uv_cancel(uv_req_t *req) {
+CAH_MOCK_STUB_FN int uv_cancel(uv_req_t *req) {
   uv_getaddrinfo_t *r = (uv_getaddrinfo_t *)req;
   r->resolved = 1;
   r->cb = NULL;
   return 0;
 }
 
-static void uv_freeaddrinfo(struct addrinfo *ai) {
+CAH_MOCK_STUB_FN void uv_freeaddrinfo(struct addrinfo *ai) {
   if (ai) {
     free(ai->ai_addr);
     free(ai);
   }
 }
 
-static int uv_getaddrinfo(uv_loop_t *loop, uv_getaddrinfo_t *resolver,
-                          uv_getaddrinfo_cb cb, const char *node,
-                          const char *service, const struct addrinfo *hints) {
+CAH_MOCK_STUB_FN int uv_getaddrinfo(uv_loop_t *loop, uv_getaddrinfo_t *resolver,
+                                    uv_getaddrinfo_cb cb, const char *node,
+                                    const char *service,
+                                    const struct addrinfo *hints) {
   (void)node;
   (void)hints;
   if (g_mock_libuv_addrinfo_fail == 2) {
@@ -264,8 +278,9 @@ static int uv_getaddrinfo(uv_loop_t *loop, uv_getaddrinfo_t *resolver,
   return 0;
 }
 
-static int uv_tcp_connect(uv_connect_t *req, uv_tcp_t *handle,
-                          const struct sockaddr *addr, uv_connect_cb cb) {
+CAH_MOCK_STUB_FN int uv_tcp_connect(uv_connect_t *req, uv_tcp_t *handle,
+                                    const struct sockaddr *addr,
+                                    uv_connect_cb cb) {
   (void)addr;
   if (g_mock_libuv_connect_fail == 2) {
     return -1;
@@ -275,8 +290,9 @@ static int uv_tcp_connect(uv_connect_t *req, uv_tcp_t *handle,
   return 0;
 }
 
-static int uv_write(uv_write_t *req, uv_stream_t *handle, const uv_buf_t bufs[],
-                    unsigned int nbufs, uv_write_cb cb) {
+CAH_MOCK_STUB_FN int uv_write(uv_write_t *req, uv_stream_t *handle,
+                              const uv_buf_t bufs[], unsigned int nbufs,
+                              uv_write_cb cb) {
   uv_tcp_t *tcp = (uv_tcp_t *)handle;
   size_t clen;
   if (g_mock_libuv_write_fail == 2) {
@@ -294,8 +310,8 @@ static int uv_write(uv_write_t *req, uv_stream_t *handle, const uv_buf_t bufs[],
   return 0;
 }
 
-static int uv_read_start(uv_stream_t *stream, uv_alloc_cb alloc_cb,
-                         uv_read_cb read_cb) {
+CAH_MOCK_STUB_FN int uv_read_start(uv_stream_t *stream, uv_alloc_cb alloc_cb,
+                                   uv_read_cb read_cb) {
   if (g_mock_libuv_read_fail == 2) {
     return -1;
   }
@@ -311,19 +327,19 @@ static int uv_read_start(uv_stream_t *stream, uv_alloc_cb alloc_cb,
   return 0;
 }
 
-static int uv_read_stop(uv_stream_t *stream) {
+CAH_MOCK_STUB_FN int uv_read_stop(uv_stream_t *stream) {
   if (stream) {
     stream->read_cb = NULL;
   }
   return 0;
 }
 
-static const unsigned char *s_mock_uv_socks_reply = NULL;
-static size_t s_mock_uv_socks_reply_len = 0;
-static int s_mock_uv_socks_eof = 0;
+extern const unsigned char *s_mock_uv_socks_reply;
+extern size_t s_mock_uv_socks_reply_len;
+extern int s_mock_uv_socks_eof;
 
-static void mock_uv_feed_bytes(uv_tcp_t *tcp, const unsigned char *src,
-                               size_t len) {
+CAH_MOCK_STUB_FN void mock_uv_feed_bytes(uv_tcp_t *tcp,
+                                         const unsigned char *src, size_t len) {
   uv_buf_t buf;
   memset(&buf, 0, sizeof(buf));
   if (!tcp->read_cb || tcp->is_closing) {
@@ -342,8 +358,8 @@ static void mock_uv_feed_bytes(uv_tcp_t *tcp, const unsigned char *src,
   }
 }
 
-static void mock_uv_drive_tcp(uv_loop_t *loop, uv_tcp_t *tcp,
-                              uv_getaddrinfo_t *resolver) {
+CAH_MOCK_STUB_FN void mock_uv_drive_tcp(uv_loop_t *loop, uv_tcp_t *tcp,
+                                        uv_getaddrinfo_t *resolver) {
   static const unsigned char def_s5_noauth[] = {
       0x05, 0x00, 0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80};
   static const unsigned char def_s5_auth[] = {
@@ -549,7 +565,7 @@ static void mock_uv_drive_tcp(uv_loop_t *loop, uv_tcp_t *tcp,
   }
 }
 
-static int uv_run(uv_loop_t *loop, int mode) {
+CAH_MOCK_STUB_FN int uv_run(uv_loop_t *loop, int mode) {
   size_t i;
 
   if (!loop || !loop->data) {

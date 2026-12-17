@@ -17,6 +17,19 @@
 #endif
 /* clang-format on */
 
+#ifndef CAH_MOCK_STUB_FN
+#if defined(__GNUC__) || defined(__clang__)
+/** @brief Unused-safe static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __attribute__((unused))
+#elif defined(_MSC_VER) || defined(__WATCOMC__)
+/** @brief Inline static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __inline
+#else
+/** @brief Fallback static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif /* __cplusplus */
@@ -163,15 +176,17 @@ static DWORD s_mock_winhttp_last_error = 0;
 static WINHTTP_STATUS_CALLBACK s_mock_winhttp_status_cb = NULL;
 static DWORD_PTR s_mock_winhttp_async_ctx = 0;
 
-static DWORD GetLastError(void) { return s_mock_winhttp_last_error; }
+CAH_MOCK_STUB_FN DWORD GetLastError(void) { return s_mock_winhttp_last_error; }
 
-static void SetLastError(DWORD dwErrCode) {
+CAH_MOCK_STUB_FN void SetLastError(DWORD dwErrCode) {
   s_mock_winhttp_last_error = dwErrCode;
 }
 
-static HINTERNET WinHttpOpen(const wchar_t *pszAgentW, DWORD dwAccessType,
-                             const wchar_t *pszProxyW,
-                             const wchar_t *pszProxyBypassW, DWORD dwFlags) {
+CAH_MOCK_STUB_FN HINTERNET WinHttpOpen(const wchar_t *pszAgentW,
+                                       DWORD dwAccessType,
+                                       const wchar_t *pszProxyW,
+                                       const wchar_t *pszProxyBypassW,
+                                       DWORD dwFlags) {
   (void)pszAgentW;
   (void)dwAccessType;
   (void)pszProxyW;
@@ -185,10 +200,9 @@ static HINTERNET WinHttpOpen(const wchar_t *pszAgentW, DWORD dwAccessType,
   return (HINTERNET)(size_t)101;
 }
 
-static WINHTTP_STATUS_CALLBACK
-WinHttpSetStatusCallback(HINTERNET hInternet,
-                         WINHTTP_STATUS_CALLBACK lpfnInternetCallback,
-                         DWORD dwNotificationFlags, DWORD_PTR dwReserved) {
+CAH_MOCK_STUB_FN WINHTTP_STATUS_CALLBACK WinHttpSetStatusCallback(
+    HINTERNET hInternet, WINHTTP_STATUS_CALLBACK lpfnInternetCallback,
+    DWORD dwNotificationFlags, DWORD_PTR dwReserved) {
   WINHTTP_STATUS_CALLBACK prev = s_mock_winhttp_status_cb;
   (void)hInternet;
   (void)dwNotificationFlags;
@@ -200,7 +214,7 @@ WinHttpSetStatusCallback(HINTERNET hInternet,
   return prev;
 }
 
-static BOOL WinHttpCloseHandle(HINTERNET hInternet) {
+CAH_MOCK_STUB_FN BOOL WinHttpCloseHandle(HINTERNET hInternet) {
   if (hInternet == (HINTERNET)(size_t)201) {
     s_mock_winhttp_status_cb = NULL;
     s_mock_winhttp_async_ctx = 0;
@@ -217,9 +231,10 @@ static BOOL WinHttpCloseHandle(HINTERNET hInternet) {
   return 1;
 }
 
-static BOOL WinHttpSetTimeouts(HINTERNET hInternet, int nResolveTimeout,
-                               int nConnectTimeout, int nSendTimeout,
-                               int nReceiveTimeout) {
+CAH_MOCK_STUB_FN BOOL WinHttpSetTimeouts(HINTERNET hInternet,
+                                         int nResolveTimeout,
+                                         int nConnectTimeout, int nSendTimeout,
+                                         int nReceiveTimeout) {
   (void)hInternet;
   (void)nResolveTimeout;
   (void)nConnectTimeout;
@@ -231,8 +246,8 @@ static BOOL WinHttpSetTimeouts(HINTERNET hInternet, int nResolveTimeout,
   return 1;
 }
 
-static BOOL WinHttpSetOption(HINTERNET hInternet, DWORD dwOption,
-                             LPVOID lpBuffer, DWORD dwBufferLength) {
+CAH_MOCK_STUB_FN BOOL WinHttpSetOption(HINTERNET hInternet, DWORD dwOption,
+                                       LPVOID lpBuffer, DWORD dwBufferLength) {
   if (hInternet || dwOption || lpBuffer || dwBufferLength) {
   }
   if (g_mock_winhttp_set_option_fail) {
@@ -241,8 +256,9 @@ static BOOL WinHttpSetOption(HINTERNET hInternet, DWORD dwOption,
   return 1;
 }
 
-static BOOL WinHttpQueryOption(HINTERNET hInternet, DWORD dwOption,
-                               LPVOID lpBuffer, LPDWORD lpdwBufferLength) {
+CAH_MOCK_STUB_FN BOOL WinHttpQueryOption(HINTERNET hInternet, DWORD dwOption,
+                                         LPVOID lpBuffer,
+                                         LPDWORD lpdwBufferLength) {
   if (hInternet) {
   }
   if (dwOption == WINHTTP_OPTION_SERVER_CERT_CONTEXT && lpBuffer &&
@@ -274,8 +290,9 @@ static BOOL WinHttpQueryOption(HINTERNET hInternet, DWORD dwOption,
   return 0;
 }
 
-static BOOL WinHttpCrackUrl(const wchar_t *pwszUrl, DWORD dwUrlLength,
-                            DWORD dwFlags, URL_COMPONENTS *lpUrlComponents) {
+CAH_MOCK_STUB_FN BOOL WinHttpCrackUrl(const wchar_t *pwszUrl, DWORD dwUrlLength,
+                                      DWORD dwFlags,
+                                      URL_COMPONENTS *lpUrlComponents) {
   const wchar_t *p;
   const wchar_t *host_start;
   const wchar_t *host_end;
@@ -341,9 +358,10 @@ static BOOL WinHttpCrackUrl(const wchar_t *pwszUrl, DWORD dwUrlLength,
   return 1;
 }
 
-static HINTERNET WinHttpConnect(HINTERNET hSession,
-                                const wchar_t *pswzServerName,
-                                INTERNET_PORT nServerPort, DWORD dwReserved) {
+CAH_MOCK_STUB_FN HINTERNET WinHttpConnect(HINTERNET hSession,
+                                          const wchar_t *pswzServerName,
+                                          INTERNET_PORT nServerPort,
+                                          DWORD dwReserved) {
   (void)pswzServerName;
   (void)nServerPort;
   (void)dwReserved;
@@ -356,12 +374,10 @@ static HINTERNET WinHttpConnect(HINTERNET hSession,
   return (HINTERNET)(size_t)102;
 }
 
-static HINTERNET WinHttpOpenRequest(HINTERNET hConnect, const wchar_t *pwszVerb,
-                                    const wchar_t *pwszObjectName,
-                                    const wchar_t *pwszVersion,
-                                    const wchar_t *pwszReferrer,
-                                    const wchar_t **ppwszAcceptTypes,
-                                    DWORD dwFlags) {
+CAH_MOCK_STUB_FN HINTERNET WinHttpOpenRequest(
+    HINTERNET hConnect, const wchar_t *pwszVerb, const wchar_t *pwszObjectName,
+    const wchar_t *pwszVersion, const wchar_t *pwszReferrer,
+    const wchar_t **ppwszAcceptTypes, DWORD dwFlags) {
   (void)pwszVerb;
   (void)pwszObjectName;
   (void)pwszVersion;
@@ -377,9 +393,10 @@ static HINTERNET WinHttpOpenRequest(HINTERNET hConnect, const wchar_t *pwszVerb,
   return (HINTERNET)(size_t)103;
 }
 
-static BOOL WinHttpAddRequestHeaders(HINTERNET hRequest,
-                                     const wchar_t *lpszHeaders,
-                                     DWORD dwHeadersLength, DWORD dwModifiers) {
+CAH_MOCK_STUB_FN BOOL WinHttpAddRequestHeaders(HINTERNET hRequest,
+                                               const wchar_t *lpszHeaders,
+                                               DWORD dwHeadersLength,
+                                               DWORD dwModifiers) {
   (void)hRequest;
   (void)lpszHeaders;
   (void)dwHeadersLength;
@@ -390,10 +407,10 @@ static BOOL WinHttpAddRequestHeaders(HINTERNET hRequest,
   return 1;
 }
 
-static BOOL WinHttpSendRequest(HINTERNET hRequest, const wchar_t *lpszHeaders,
-                               DWORD dwHeadersLength, LPVOID lpOptional,
-                               DWORD dwOptionalLength, DWORD dwTotalLength,
-                               DWORD_PTR dwContext) {
+CAH_MOCK_STUB_FN BOOL WinHttpSendRequest(
+    HINTERNET hRequest, const wchar_t *lpszHeaders, DWORD dwHeadersLength,
+    LPVOID lpOptional, DWORD dwOptionalLength, DWORD dwTotalLength,
+    DWORD_PTR dwContext) {
   (void)lpszHeaders;
   (void)dwHeadersLength;
   (void)lpOptional;
@@ -429,9 +446,9 @@ static BOOL WinHttpSendRequest(HINTERNET hRequest, const wchar_t *lpszHeaders,
   return 1;
 }
 
-static BOOL WinHttpWriteData(HINTERNET hRequest, LPCVOID lpBuffer,
-                             DWORD dwNumberOfBytesToWrite,
-                             LPDWORD lpdwNumberOfBytesWritten) {
+CAH_MOCK_STUB_FN BOOL WinHttpWriteData(HINTERNET hRequest, LPCVOID lpBuffer,
+                                       DWORD dwNumberOfBytesToWrite,
+                                       LPDWORD lpdwNumberOfBytesWritten) {
   (void)lpBuffer;
   if (g_mock_winhttp_write_data_fail) {
     return 0;
@@ -449,7 +466,8 @@ static BOOL WinHttpWriteData(HINTERNET hRequest, LPCVOID lpBuffer,
   return 1;
 }
 
-static BOOL WinHttpReceiveResponse(HINTERNET hRequest, LPVOID lpReserved) {
+CAH_MOCK_STUB_FN BOOL WinHttpReceiveResponse(HINTERNET hRequest,
+                                             LPVOID lpReserved) {
   (void)lpReserved;
   if (g_mock_winhttp_receive_response_fail) {
     return 0;
@@ -462,9 +480,11 @@ static BOOL WinHttpReceiveResponse(HINTERNET hRequest, LPVOID lpReserved) {
   return 1;
 }
 
-static BOOL WinHttpQueryHeaders(HINTERNET hRequest, DWORD dwInfoLevel,
-                                const wchar_t *pwszName, LPVOID lpBuffer,
-                                LPDWORD lpdwBufferLength, LPDWORD lpdwIndex) {
+CAH_MOCK_STUB_FN BOOL WinHttpQueryHeaders(HINTERNET hRequest, DWORD dwInfoLevel,
+                                          const wchar_t *pwszName,
+                                          LPVOID lpBuffer,
+                                          LPDWORD lpdwBufferLength,
+                                          LPDWORD lpdwIndex) {
   (void)hRequest;
   (void)pwszName;
   (void)lpdwIndex;
@@ -514,8 +534,8 @@ static BOOL WinHttpQueryHeaders(HINTERNET hRequest, DWORD dwInfoLevel,
   return 0;
 }
 
-static BOOL WinHttpQueryDataAvailable(HINTERNET hRequest,
-                                      LPDWORD lpdwNumberOfBytesAvailable) {
+CAH_MOCK_STUB_FN BOOL WinHttpQueryDataAvailable(
+    HINTERNET hRequest, LPDWORD lpdwNumberOfBytesAvailable) {
   DWORD avail = 0;
   if (g_mock_winhttp_query_data_available_fail == 2) {
     g_mock_winhttp_query_data_available_fail = 1;
@@ -542,9 +562,9 @@ static BOOL WinHttpQueryDataAvailable(HINTERNET hRequest,
   return 1;
 }
 
-static BOOL WinHttpReadData(HINTERNET hRequest, LPVOID lpBuffer,
-                            DWORD dwNumberOfBytesToRead,
-                            LPDWORD lpdwNumberOfBytesRead) {
+CAH_MOCK_STUB_FN BOOL WinHttpReadData(HINTERNET hRequest, LPVOID lpBuffer,
+                                      DWORD dwNumberOfBytesToRead,
+                                      LPDWORD lpdwNumberOfBytesRead) {
   if (g_mock_winhttp_read_data_fail == 2 &&
       hRequest == (HINTERNET)(size_t)203 && s_mock_winhttp_status_cb) {
     s_mock_winhttp_status_cb(hRequest, s_mock_winhttp_async_ctx,

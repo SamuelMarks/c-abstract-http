@@ -30,6 +30,7 @@
 #include "mock_stubs/mock_wininet.h"
 #endif
 #include "wincrypt_compat.h"
+#include "win_http_common.h"
 /* clang-format on */
 
 #ifndef INTERNET_FLAG_ASYNC
@@ -92,109 +93,6 @@
 static int g_mock_wininet_conv_fail = 0;
 #endif
 
-/**
- * @brief Convert a UTF-8 string into a UTF-16 wide-character buffer.
- * @param s Source NUL-terminated UTF-8 string.
- * @param ws Destination wide-character buffer.
- * @param buf_cap Capacity of @p ws in wchar_t elements.
- * @param out_len Receives written wide-character count.
- * @return C_ABSTRACT_HTTP_SUCCESS or C_ABSTRACT_HTTP_ERR_INVAL.
- */
-NO_DISCARD static c_abstract_http_error_t
-ascii_to_wide(const char *s, wchar_t *ws, size_t buf_cap, size_t *out_len) {
-  size_t si = 0;
-  size_t wi = 0;
-  if (!s || !ws || buf_cap == 0 || !out_len) {
-    return C_ABSTRACT_HTTP_ERR_INVAL;
-  }
-#if defined(C_ABSTRACT_HTTP_TEST_OOM)
-  if (g_mock_wininet_conv_fail > 0 && --g_mock_wininet_conv_fail == 0) {
-    return C_ABSTRACT_HTTP_ERR_INVAL;
-  }
-#endif
-  while (s[si] != '\0' && wi + 1 < buf_cap) {
-    unsigned char b0 = (unsigned char)s[si];
-    if (b0 < 0x80U) {
-      ws[wi++] = (wchar_t)b0;
-      si += 1;
-    } else if ((b0 & 0xE0U) == 0xC0U &&
-               ((unsigned char)s[si + 1] & 0xC0U) == 0x80U) {
-      unsigned long cp = (((unsigned long)(b0 & 0x1FU)) << 6) |
-                         (unsigned long)((unsigned char)s[si + 1] & 0x3FU);
-      ws[wi++] = (wchar_t)cp;
-      si += 2;
-    } else if ((b0 & 0xF0U) == 0xE0U &&
-               ((unsigned char)s[si + 1] & 0xC0U) == 0x80U &&
-               ((unsigned char)s[si + 2] & 0xC0U) == 0x80U) {
-      unsigned long cp =
-          (((unsigned long)(b0 & 0x0FU)) << 12) |
-          (((unsigned long)((unsigned char)s[si + 1] & 0x3FU)) << 6) |
-          (unsigned long)((unsigned char)s[si + 2] & 0x3FU);
-      ws[wi++] = (wchar_t)cp;
-      si += 3;
-    } else if ((b0 & 0xF8U) == 0xF0U &&
-               ((unsigned char)s[si + 1] & 0xC0U) == 0x80U &&
-               ((unsigned char)s[si + 2] & 0xC0U) == 0x80U &&
-               ((unsigned char)s[si + 3] & 0xC0U) == 0x80U &&
-               wi + 2 < buf_cap) {
-      unsigned long cp =
-          (((unsigned long)(b0 & 0x07U)) << 18) |
-          (((unsigned long)((unsigned char)s[si + 1] & 0x3FU)) << 12) |
-          (((unsigned long)((unsigned char)s[si + 2] & 0x3FU)) << 6) |
-          (unsigned long)((unsigned char)s[si + 3] & 0x3FU);
-      cp -= 0x10000UL;
-      ws[wi++] = (wchar_t)(0xD800UL + ((cp >> 10) & 0x3FFUL));
-      ws[wi++] = (wchar_t)(0xDC00UL + (cp & 0x3FFUL));
-      si += 4;
-    } else {
-      ws[wi++] = (wchar_t)b0;
-      si += 1;
-    }
-  }
-  ws[wi] = L'\0';
-  *out_len = wi;
-  return C_ABSTRACT_HTTP_SUCCESS;
-}
-
-/**
- * @brief Convert a UTF-16 wide-character string into a UTF-8 buffer.
- * @param ws Source NUL-terminated wide string.
- * @param s Destination char buffer.
- * @param buf_cap Capacity of @p s in bytes.
- * @param out_len Receives written byte count.
- * @return C_ABSTRACT_HTTP_SUCCESS or C_ABSTRACT_HTTP_ERR_INVAL.
- */
-NO_DISCARD static c_abstract_http_error_t
-wide_to_ascii(const wchar_t *ws, char *s, size_t buf_cap, size_t *out_len) {
-  size_t wi = 0;
-  size_t si = 0;
-  if (!ws || !s || buf_cap == 0 || !out_len) {
-    return C_ABSTRACT_HTTP_ERR_INVAL;
-  }
-#if defined(C_ABSTRACT_HTTP_TEST_OOM)
-  if (g_mock_wininet_conv_fail > 0 && --g_mock_wininet_conv_fail == 0) {
-    return C_ABSTRACT_HTTP_ERR_INVAL;
-  }
-#endif
-  while (ws[wi] != L'\0' && si + 4 < buf_cap) {
-    unsigned long cp = (unsigned long)ws[wi] & 0xFFFFUL;
-    if (cp < 0x80UL) {
-      s[si++] = (char)cp;
-    } else if (cp < 0x800UL) {
-      s[si++] = (char)(0xC0UL | (cp >> 6));
-      s[si++] = (char)(0x80UL | (cp & 0x3FUL));
-    } else {
-      s[si++] = (char)(0xE0UL | (cp >> 12));
-      s[si++] = (char)(0x80UL | ((cp >> 6) & 0x3FUL));
-      s[si++] = (char)(0x80UL | (cp & 0x3FUL));
-    }
-    wi++;
-  }
-  s[si] = '\0';
-  *out_len = si;
-  return C_ABSTRACT_HTTP_SUCCESS;
-}
-
 struct WinInetAsyncSlot;
 
 /** @brief Internal struct HttpTransportContext */
@@ -226,252 +124,39 @@ struct HttpTransportContext {
 static int s_mock_wininet_release_tls_fail = 0;
 #endif
 
-/**
- * @brief Release CryptoAPI certificate stores and contexts held by @p ctx.
- * @param ctx WinINet transport context.
- * @return C_ABSTRACT_HTTP_SUCCESS or fault-injected error enum.
- */
-NO_DISCARD static c_abstract_http_error_t
-wininet_release_tls_handles(struct HttpTransportContext *ctx) {
-  if (ctx->client_cert_ctx) {
-    CertFreeCertificateContext(ctx->client_cert_ctx);
-    ctx->client_cert_ctx = NULL;
-  }
-  if (ctx->client_store) {
-    CertCloseStore(ctx->client_store, 0);
-    ctx->client_store = NULL;
-  }
-  if (ctx->ca_store) {
-    CertCloseStore(ctx->ca_store, 0);
-    ctx->ca_store = NULL;
-  }
 #if defined(C_ABSTRACT_HTTP_TEST_OOM)
-  if (s_mock_wininet_release_tls_fail > 0 ||
-      (s_mock_wininet_release_tls_fail < 0 &&
-       ++s_mock_wininet_release_tls_fail == 0)) {
-    return C_ABSTRACT_HTTP_ERR_IO;
-  }
+/** @brief Optional conversion fault-injection pointer for WinINet */
+#define CAH_WININET_CONV_PTR (&g_mock_wininet_conv_fail)
+/** @brief Optional TLS release fault-injection pointer for WinINet */
+#define CAH_WININET_REL_PTR (&s_mock_wininet_release_tls_fail)
+#else
+/** @brief Optional conversion fault-injection pointer for WinINet */
+#define CAH_WININET_CONV_PTR ((int *)NULL)
+/** @brief Optional TLS release fault-injection pointer for WinINet */
+#define CAH_WININET_REL_PTR ((int *)NULL)
 #endif
-  return C_ABSTRACT_HTTP_SUCCESS;
-}
 
-/**
- * @brief Replace an optional heap string pointer on `HttpConfig`.
- * @param dst Target string pointer slot.
- * @param src Optional source string (may be NULL).
- * @return C_ABSTRACT_HTTP_SUCCESS or C_ABSTRACT_HTTP_ERR_NOMEM.
- */
-NO_DISCARD static c_abstract_http_error_t wininet_opt_strdup(char **dst,
-                                                             const char *src) {
-  free(*dst);
-  *dst = NULL;
-  if (!src) {
-    return C_ABSTRACT_HTTP_SUCCESS;
-  }
-  return c_abstract_http_strdup(src, dst);
-}
-
-/**
- * @brief Decode PEM/DER certificate bytes and insert into @p store.
- * @param store Open CryptoAPI `HCERTSTORE`.
- * @param raw Raw PEM or DER certificate buffer.
- * @param raw_len Byte length of @p raw.
- * @return C_ABSTRACT_HTTP_SUCCESS or error enum.
- */
-NO_DISCARD static c_abstract_http_error_t
-wininet_add_ca_blob(void *store, const unsigned char *raw, size_t raw_len) {
-  unsigned char *der = NULL;
-  size_t der_len = 0;
-  BOOL added;
-  c_abstract_http_error_t rc;
-
-  rc = c_abstract_http_pem_or_der_decode(raw, raw_len, &der, &der_len);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
-  }
-  added = CertAddEncodedCertificateToStore(store, CAH_X509_PKCS7_ENCODING, der,
-                                           (DWORD)der_len,
-                                           CAH_CERT_STORE_ADD_ALWAYS, NULL);
-  free(der);
-  return added ? C_ABSTRACT_HTTP_SUCCESS : C_ABSTRACT_HTTP_ERR_ACCES;
-}
-
-/**
- * @brief Validate and materialize CA store, mTLS client cert, and SPKI pin on
- * @p ctx.
- * @param ctx WinINet transport context.
- * @param config Caller-supplied HTTP configuration.
- * @return C_ABSTRACT_HTTP_SUCCESS or error enum.
- */
-NO_DISCARD static c_abstract_http_error_t
-wininet_apply_tls_materials(struct HttpTransportContext *ctx,
-                            const struct HttpConfig *config) {
-  c_abstract_http_error_t rc;
-
-  if ((config->client_cert_path && !config->client_key_path) ||
-      (!config->client_cert_path && config->client_key_path) ||
-      (config->ca_buffer_len > 0U && !config->ca_buffer)) {
-    return C_ABSTRACT_HTTP_ERR_INVAL;
-  }
-
-  rc = wininet_release_tls_handles(ctx);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rc;
-  }
-
-  rc = wininet_opt_strdup(&ctx->config.ca_path, config->ca_path);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    goto cleanup;
-  }
-  free(ctx->config.ca_buffer);
-  ctx->config.ca_buffer = NULL;
-  ctx->config.ca_buffer_len = 0;
-  if (config->ca_buffer && config->ca_buffer_len > 0U) {
-    ctx->config.ca_buffer = (unsigned char *)malloc(config->ca_buffer_len);
-    if (!ctx->config.ca_buffer) {
-      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
-      goto cleanup;
-    }
-    memcpy(ctx->config.ca_buffer, config->ca_buffer, config->ca_buffer_len);
-    ctx->config.ca_buffer_len = config->ca_buffer_len;
-  }
-  rc = wininet_opt_strdup(&ctx->config.client_cert_path,
-                          config->client_cert_path);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    goto cleanup;
-  }
-  rc =
-      wininet_opt_strdup(&ctx->config.client_key_path, config->client_key_path);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    goto cleanup;
-  }
-  rc =
-      wininet_opt_strdup(&ctx->config.cert_pin_sha256, config->cert_pin_sha256);
-  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-    goto cleanup;
-  }
-
-  if (config->ca_path || (config->ca_buffer && config->ca_buffer_len > 0U)) {
-    ctx->ca_store = CertOpenStore(CAH_CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
-    if (!ctx->ca_store) {
-      rc = C_ABSTRACT_HTTP_ERR_NOMEM;
-      goto cleanup;
-    }
-    if (config->ca_path) {
-      unsigned char *fbuf = NULL;
-      size_t flen = 0;
-      rc = c_abstract_http_read_file_bytes(config->ca_path, &fbuf, &flen);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        goto cleanup;
-      }
-      rc = wininet_add_ca_blob(ctx->ca_store, fbuf, flen);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(fbuf);
-        goto cleanup;
-      }
-      free(fbuf);
-    }
-    if (config->ca_buffer && config->ca_buffer_len > 0U) {
-      rc = wininet_add_ca_blob(ctx->ca_store, config->ca_buffer,
-                               config->ca_buffer_len);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        goto cleanup;
-      }
-    }
-  }
-
-  if (config->client_cert_path && config->client_key_path) {
-    unsigned char *cbuf = NULL;
-    size_t clen = 0;
-    unsigned char *kbuf = NULL;
-    size_t klen = 0;
-    CAH_CRYPTOAPI_BLOB pfx_blob;
-
-    rc =
-        c_abstract_http_read_file_bytes(config->client_cert_path, &cbuf, &clen);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      goto cleanup;
-    }
-    rc = c_abstract_http_read_file_bytes(config->client_key_path, &kbuf, &klen);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(cbuf);
-      goto cleanup;
-    }
-
-    pfx_blob.cbData = (DWORD)clen;
-    pfx_blob.pbData = cbuf;
-    ctx->client_store = PFXImportCertStore(&pfx_blob, L"", 0);
-    if (ctx->client_store) {
-      ctx->client_cert_ctx = CertEnumCertificatesInStore(ctx->client_store, 0);
-      free(cbuf);
-      free(kbuf);
-      if (!ctx->client_cert_ctx) {
-        rc = C_ABSTRACT_HTTP_ERR_ACCES;
-        goto cleanup;
-      }
-    } else {
-      unsigned char *cder = NULL;
-      size_t cder_len = 0;
-      unsigned char *kder = NULL;
-      size_t kder_len = 0;
-
-      rc = c_abstract_http_pem_or_der_decode(cbuf, clen, &cder, &cder_len);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(cbuf);
-        free(kbuf);
-        goto cleanup;
-      }
-      free(cbuf);
-      rc = c_abstract_http_pem_or_der_decode(kbuf, klen, &kder, &kder_len);
-      if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-        free(kbuf);
-        free(cder);
-        goto cleanup;
-      }
-      free(kbuf);
-      free(kder);
-      ctx->client_cert_ctx = CertCreateCertificateContext(
-          CAH_X509_PKCS7_ENCODING, cder, (DWORD)cder_len);
-      free(cder);
-      if (!ctx->client_cert_ctx) {
-        rc = C_ABSTRACT_HTTP_ERR_ACCES;
-        goto cleanup;
-      }
-    }
-  }
-  return C_ABSTRACT_HTTP_SUCCESS;
-
-cleanup: {
-  c_abstract_http_error_t rel_rc = wininet_release_tls_handles(ctx);
-  if (rel_rc != C_ABSTRACT_HTTP_SUCCESS) {
-    return rel_rc;
-  }
-}
-  return rc;
-}
-
-/**
- * @brief Verify that @p target DER certificate is anchored in @p store.
- * @param store CryptoAPI `HCERTSTORE` containing custom CA anchors.
- * @param target Terminal root certificate from built chain.
- * @return C_ABSTRACT_HTTP_SUCCESS if anchored, else C_ABSTRACT_HTTP_ERR_ACCES.
- */
-NO_DISCARD static c_abstract_http_error_t
-wininet_require_cert_in_store(void *store, const CAH_CERT_CONTEXT *target) {
-  CAH_CERT_CONTEXT *cur = NULL;
-  for (;;) {
-    cur = CertEnumCertificatesInStore(store, cur);
-    if (!cur) {
-      return C_ABSTRACT_HTTP_ERR_ACCES;
-    }
-    if (cur->cbCertEncoded == target->cbCertEncoded &&
-        memcmp(cur->pbCertEncoded, target->pbCertEncoded,
-               (size_t)target->cbCertEncoded) == 0) {
-      CertFreeCertificateContext(cur);
-      return C_ABSTRACT_HTTP_SUCCESS;
-    }
-  }
-}
+/** @brief Forward ascii_to_wide to shared Windows helper */
+#define ascii_to_wide(s, ws, cap, out)                                         \
+  cah_win_ascii_to_wide((s), (ws), (cap), (out), CAH_WININET_CONV_PTR)
+/** @brief Forward wide_to_ascii to shared Windows helper */
+#define wide_to_ascii(ws, s, cap, out)                                         \
+  cah_win_wide_to_ascii((ws), (s), (cap), (out), CAH_WININET_CONV_PTR)
+/** @brief Forward method_to_wide to shared Windows helper */
+#define method_to_wide(m, out)                                                 \
+  cah_win_method_to_wide((m), (out), CAH_WININET_CONV_PTR)
+/** @brief Forward headers_to_wide_block to shared Windows helper */
+#define headers_to_wide_block(h, out)                                          \
+  cah_win_headers_to_wide_block((h), (out), CAH_WININET_CONV_PTR)
+/** @brief Forward wininet_release_tls_handles to shared Windows helper */
+#define wininet_release_tls_handles(c)                                         \
+  cah_win_release_tls_handles(&(c)->ca_store, &(c)->client_store,              \
+                              &(c)->client_cert_ctx, CAH_WININET_REL_PTR)
+/** @brief Forward wininet_apply_tls_materials to shared Windows helper */
+#define wininet_apply_tls_materials(c, cfg)                                    \
+  cah_win_apply_tls_materials(&(c)->config, (cfg), &(c)->ca_store,             \
+                              &(c)->client_store, &(c)->client_cert_ctx,       \
+                              CAH_WININET_REL_PTR)
 
 /**
  * @brief Verify peer server TLS certificate chain against custom CA store and
@@ -486,7 +171,7 @@ wininet_verify_peer_tls(const struct HttpTransportContext *ctx,
   CAH_CERT_CHAIN_CONTEXT *srv_chain = NULL;
   DWORD cb = (DWORD)sizeof(srv_chain);
   CAH_CERT_CONTEXT *leaf_cert;
-  c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
+  c_abstract_http_error_t rc;
 
   if (!InternetQueryOption(hRequest, INTERNET_OPTION_SERVER_CERT_CHAIN_CONTEXT,
                            &srv_chain, &cb) ||
@@ -500,65 +185,12 @@ wininet_verify_peer_tls(const struct HttpTransportContext *ctx,
     return C_ABSTRACT_HTTP_ERR_ACCES;
   }
   leaf_cert = srv_chain->rgpChain[0]->rgpElement[0]->pCertContext;
-
-  if (ctx->ca_store && ctx->config.verify_peer) {
-    CAH_CERT_CHAIN_PARA chain_para;
-    CAH_CERT_CHAIN_CONTEXT *custom_chain = NULL;
-    const CAH_CERT_SIMPLE_CHAIN *sc;
-    const CAH_CERT_CONTEXT *root_cert;
-    DWORD err_mask;
-
-    memset(&chain_para, 0, sizeof(chain_para));
-    chain_para.cbSize = (DWORD)sizeof(chain_para);
-    if (!CertGetCertificateChain(
-            NULL, leaf_cert, NULL, ctx->ca_store, &chain_para,
-            CAH_CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, NULL, &custom_chain) ||
-        !custom_chain) {
-      CertFreeCertificateChain(srv_chain);
-      return C_ABSTRACT_HTTP_ERR_ACCES;
-    }
-    if (custom_chain->cChain == 0U || !custom_chain->rgpChain[0] ||
-        custom_chain->rgpChain[0]->cElement == 0U) {
-      CertFreeCertificateChain(custom_chain);
-      CertFreeCertificateChain(srv_chain);
-      return C_ABSTRACT_HTTP_ERR_ACCES;
-    }
-    sc = custom_chain->rgpChain[0];
-    root_cert = sc->rgpElement[sc->cElement - 1U]->pCertContext;
-    err_mask = custom_chain->TrustStatus.dwErrorStatus &
-               ~CAH_CERT_TRUST_IS_UNTRUSTED_ROOT;
-    if (err_mask != 0UL) {
-      CertFreeCertificateChain(custom_chain);
-      CertFreeCertificateChain(srv_chain);
-      return C_ABSTRACT_HTTP_ERR_ACCES;
-    }
-    rc = wininet_require_cert_in_store(ctx->ca_store, root_cert);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      CertFreeCertificateChain(custom_chain);
-      CertFreeCertificateChain(srv_chain);
-      return rc;
-    }
-    CertFreeCertificateChain(custom_chain);
+  rc = cah_win_verify_peer_leaf_cert(ctx->ca_store, ctx->config.verify_peer,
+                                     ctx->config.cert_pin_sha256, leaf_cert);
+  if (rc != C_ABSTRACT_HTTP_SUCCESS) {
+    CertFreeCertificateChain(srv_chain);
+    return rc;
   }
-
-  if (ctx->config.cert_pin_sha256) {
-    const unsigned char *spki_der = NULL;
-    size_t spki_len = 0;
-    rc = c_abstract_http_x509_extract_spki_der(leaf_cert->pbCertEncoded,
-                                               (size_t)leaf_cert->cbCertEncoded,
-                                               &spki_der, &spki_len);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      CertFreeCertificateChain(srv_chain);
-      return rc;
-    }
-    rc = c_abstract_http_verify_spki_pin_sha256(spki_der, spki_len,
-                                                ctx->config.cert_pin_sha256);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      CertFreeCertificateChain(srv_chain);
-      return rc;
-    }
-  }
-
   CertFreeCertificateChain(srv_chain);
   return C_ABSTRACT_HTTP_SUCCESS;
 }
@@ -578,121 +210,6 @@ NO_DISCARD static c_abstract_http_error_t safe_close_handle(HINTERNET *h) {
   }
   return C_ABSTRACT_HTTP_SUCCESS;
 }
-
-/**
- * @brief Map an HttpMethod enum to a wide-character HTTP verb string.
- * @param method Input HTTP method enum.
- * @param out Receives wide literal string pointer.
- * @return C_ABSTRACT_HTTP_SUCCESS or C_ABSTRACT_HTTP_ERR_INVAL.
- */
-NO_DISCARD static c_abstract_http_error_t method_to_wide(enum HttpMethod method,
-                                                         const wchar_t **out) {
-  if (!out) {
-    return C_ABSTRACT_HTTP_ERR_INVAL;
-  }
-#if defined(C_ABSTRACT_HTTP_TEST_OOM)
-  if (g_mock_wininet_conv_fail > 0 && --g_mock_wininet_conv_fail == 0) {
-    return C_ABSTRACT_HTTP_ERR_INVAL;
-  }
-#endif
-  switch ((int)method) {
-  case HTTP_GET:
-    *out = L"GET";
-    break;
-  case HTTP_POST:
-    *out = L"POST";
-    break;
-  case HTTP_PUT:
-    *out = L"PUT";
-    break;
-  case HTTP_DELETE:
-    *out = L"DELETE";
-    break;
-  case HTTP_HEAD:
-    *out = L"HEAD";
-    break;
-  case HTTP_PATCH:
-    *out = L"PATCH";
-    break;
-  case HTTP_OPTIONS:
-    *out = L"OPTIONS";
-    break;
-  case HTTP_TRACE:
-    *out = L"TRACE";
-    break;
-  case HTTP_QUERY:
-    *out = L"QUERY";
-    break;
-  case HTTP_CONNECT:
-    *out = L"CONNECT";
-    break;
-  default:
-    *out = L"GET";
-    break;
-  }
-  return C_ABSTRACT_HTTP_SUCCESS;
-}
-
-/**
- * @brief Serialize HttpHeaders into a CRLF-delimited wide-character block.
- * @param headers Source headers collection.
- * @param out Receives newly allocated wide header block (or NULL if empty).
- * @return C_ABSTRACT_HTTP_SUCCESS or C_ABSTRACT_HTTP_ERR_NOMEM.
- */
-NO_DISCARD static c_abstract_http_error_t
-headers_to_wide_block(const struct HttpHeaders *headers, wchar_t **out) {
-  size_t i;
-  size_t total_wchars = 0;
-  wchar_t *buf;
-  wchar_t *p;
-
-  *out = NULL;
-  if (headers->count == 0) {
-    return C_ABSTRACT_HTTP_SUCCESS;
-  }
-
-  for (i = 0; i < headers->count; ++i) {
-    total_wchars += strlen(headers->headers[i].key);
-    total_wchars += strlen(headers->headers[i].value);
-    total_wchars += 4;
-  }
-  total_wchars += 1;
-
-  buf = (wchar_t *)calloc(total_wchars, sizeof(wchar_t));
-  if (!buf) {
-    return C_ABSTRACT_HTTP_ERR_NOMEM;
-  }
-
-  p = buf;
-  for (i = 0; i < headers->count; ++i) {
-    size_t written = 0;
-    c_abstract_http_error_t rc = ascii_to_wide(
-        headers->headers[i].key, p, total_wchars - (size_t)(p - buf), &written);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(buf);
-      return rc;
-    }
-    p += written;
-    p[0] = L':';
-    p[1] = L' ';
-    p += 2;
-
-    rc = ascii_to_wide(headers->headers[i].value, p,
-                       total_wchars - (size_t)(p - buf), &written);
-    if (rc != C_ABSTRACT_HTTP_SUCCESS) {
-      free(buf);
-      return rc;
-    }
-    p += written;
-    p[0] = L'\r';
-    p[1] = L'\n';
-    p += 2;
-  }
-  *p = L'\0';
-  *out = buf;
-  return C_ABSTRACT_HTTP_SUCCESS;
-}
-
 /**
  * @brief Initialize the global WinInet environment.
  *
@@ -1995,34 +1512,7 @@ c_abstract_http_test_wininet_slot_guard(int mode) {
     return wininet_async_settle_and_free(&dummy, NULL, C_ABSTRACT_HTTP_SUCCESS);
   }
   if (mode >= 2 && mode <= 10) {
-    wchar_t wbuf[8];
-    char cbuf[8];
-    size_t len = 0;
-    if (mode == 2) {
-      return ascii_to_wide(NULL, wbuf, 8, &len);
-    }
-    if (mode == 3) {
-      return ascii_to_wide("a", NULL, 8, &len);
-    }
-    if (mode == 4) {
-      return ascii_to_wide("a", wbuf, 0, &len);
-    }
-    if (mode == 5) {
-      return ascii_to_wide("a", wbuf, 8, NULL);
-    }
-    if (mode == 6) {
-      return wide_to_ascii(NULL, cbuf, 8, &len);
-    }
-    if (mode == 7) {
-      return wide_to_ascii(L"a", NULL, 8, &len);
-    }
-    if (mode == 8) {
-      return wide_to_ascii(L"a", cbuf, 0, &len);
-    }
-    if (mode == 9) {
-      return wide_to_ascii(L"a", cbuf, 8, NULL);
-    }
-    return method_to_wide(HTTP_GET, NULL);
+    return cah_win_test_conv_null_guards(mode);
   }
   {
     struct HttpTransportContext dctx;
@@ -2059,25 +1549,14 @@ c_abstract_http_test_wininet_wincrypt_fault(int kind, int val);
 
 NO_DISCARD c_abstract_http_error_t
 c_abstract_http_test_wininet_wincrypt_fault(int kind, int val) {
-  if (kind == 6) {
-    s_mock_wininet_release_tls_fail = val;
-  }
-#if !defined(_WIN32)
-  else if (kind == 1) {
-    s_mock_wincrypt_open_store_fail = val;
-  } else if (kind == 2) {
-    s_mock_wincrypt_add_cert_fail = val;
-  } else if (kind == 3) {
-    s_mock_wincrypt_create_cert_fail = val;
-  } else if (kind == 4) {
-    s_mock_wincrypt_chain_mode = val;
-  } else if (kind == 5) {
-    s_mock_wincrypt_query_cert_mode = val;
-  }
-#else
-  else if (val) {
-  }
-#endif
-  return C_ABSTRACT_HTTP_SUCCESS;
+  return cah_win_set_wincrypt_fault(kind, val,
+                                    &s_mock_wininet_release_tls_fail);
 }
 #endif
+
+#undef ascii_to_wide
+#undef wide_to_ascii
+#undef method_to_wide
+#undef headers_to_wide_block
+#undef wininet_release_tls_handles
+#undef wininet_apply_tls_materials

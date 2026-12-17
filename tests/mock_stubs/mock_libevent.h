@@ -17,6 +17,19 @@ extern "C" {
 #include <c_abstract_http/http_types.h>
 /* clang-format on */
 
+#ifndef CAH_MOCK_STUB_FN
+#if defined(__GNUC__) || defined(__clang__)
+/** @brief Unused-safe static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __attribute__((unused))
+#elif defined(_MSC_VER) || defined(__WATCOMC__)
+/** @brief Inline static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __inline
+#else
+/** @brief Fallback static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static
+#endif
+#endif
+
 extern int g_mock_libevent_global_init_fail;
 extern int g_mock_libevent_context_init_fail;
 extern int g_mock_libevent_config_init_fail;
@@ -109,26 +122,26 @@ struct event_base {
   size_t pending_count;
 };
 
-static struct event_base *event_base_new(void) {
+CAH_MOCK_STUB_FN struct event_base *event_base_new(void) {
   if (g_mock_libevent_base_new_fail) {
     return NULL;
   }
   return (struct event_base *)calloc(1, sizeof(struct event_base));
 }
 
-static void event_base_free(struct event_base *base) {
+CAH_MOCK_STUB_FN void event_base_free(struct event_base *base) {
   if (base) {
     free(base);
   }
 }
 
-static void event_base_loopbreak(struct event_base *base) {
+CAH_MOCK_STUB_FN void event_base_loopbreak(struct event_base *base) {
   if (base) {
     base->loop_break = 1;
   }
 }
 
-static struct evhttp_connection *
+CAH_MOCK_STUB_FN struct evhttp_connection *
 evhttp_connection_base_new(struct event_base *base, void *dnsbase,
                            const char *address, unsigned short port) {
   struct evhttp_connection *conn;
@@ -155,7 +168,7 @@ evhttp_connection_base_new(struct event_base *base, void *dnsbase,
   return conn;
 }
 
-static struct bufferevent *
+CAH_MOCK_STUB_FN struct bufferevent *
 bufferevent_openssl_socket_new(struct event_base *base, int fd, void *ssl,
                                int state, int options) {
   struct bufferevent *bev;
@@ -174,11 +187,13 @@ bufferevent_openssl_socket_new(struct event_base *base, int fd, void *ssl,
   return bev;
 }
 
-static void bufferevent_free(struct bufferevent *bev) { free(bev); }
+CAH_MOCK_STUB_FN void bufferevent_free(struct bufferevent *bev) { free(bev); }
 
-static struct evhttp_connection *evhttp_connection_base_bufferevent_new(
-    struct event_base *base, void *dnsbase, struct bufferevent *bev,
-    const char *address, unsigned short port) {
+CAH_MOCK_STUB_FN struct evhttp_connection *
+evhttp_connection_base_bufferevent_new(struct event_base *base, void *dnsbase,
+                                       struct bufferevent *bev,
+                                       const char *address,
+                                       unsigned short port) {
   struct evhttp_connection *conn =
       evhttp_connection_base_new(base, dnsbase, address, port);
   if (!conn) {
@@ -188,14 +203,15 @@ static struct evhttp_connection *evhttp_connection_base_bufferevent_new(
   return conn;
 }
 
-static void evhttp_connection_set_timeout(struct evhttp_connection *conn,
-                                          int timeout_in_secs) {
+CAH_MOCK_STUB_FN void
+evhttp_connection_set_timeout(struct evhttp_connection *conn,
+                              int timeout_in_secs) {
   if (conn) {
     conn->timeout_sec = (long)timeout_in_secs;
   }
 }
 
-static void evbuffer_free_internal(struct evbuffer *buf) {
+CAH_MOCK_STUB_FN void evbuffer_free_internal(struct evbuffer *buf) {
   if (buf->data) {
     free(buf->data);
     buf->data = NULL;
@@ -204,15 +220,15 @@ static void evbuffer_free_internal(struct evbuffer *buf) {
   buf->cap = 0;
 }
 
-static void evhttp_connection_free(struct evhttp_connection *conn) {
+CAH_MOCK_STUB_FN void evhttp_connection_free(struct evhttp_connection *conn) {
   if (conn) {
     free(conn->bev);
     free(conn);
   }
 }
 
-static struct evhttp_request *evhttp_request_new(evhttp_request_cb_t cb,
-                                                 void *arg) {
+CAH_MOCK_STUB_FN struct evhttp_request *
+evhttp_request_new(evhttp_request_cb_t cb, void *arg) {
   struct evhttp_request *req;
   if (g_mock_libevent_req_new_fail) {
     req = NULL;
@@ -227,7 +243,7 @@ static struct evhttp_request *evhttp_request_new(evhttp_request_cb_t cb,
   return req;
 }
 
-static void evhttp_request_free(struct evhttp_request *req) {
+CAH_MOCK_STUB_FN void evhttp_request_free(struct evhttp_request *req) {
   size_t i;
   if (req) {
     for (i = 0; i < req->output_headers.count; ++i) {
@@ -244,39 +260,40 @@ static void evhttp_request_free(struct evhttp_request *req) {
   }
 }
 
-static void evhttp_request_set_chunked_cb(struct evhttp_request *req,
-                                          evhttp_chunk_cb_t cb) {
+CAH_MOCK_STUB_FN void evhttp_request_set_chunked_cb(struct evhttp_request *req,
+                                                    evhttp_chunk_cb_t cb) {
   if (req) {
     req->chunk_cb = cb;
   }
 }
 
-static struct evkeyvalq *
+CAH_MOCK_STUB_FN struct evkeyvalq *
 evhttp_request_get_output_headers(struct evhttp_request *req) {
   return &req->output_headers;
 }
 
-static struct evkeyvalq *
+CAH_MOCK_STUB_FN struct evkeyvalq *
 evhttp_request_get_input_headers(struct evhttp_request *req) {
   return &req->input_headers;
 }
 
-static struct evbuffer *
+CAH_MOCK_STUB_FN struct evbuffer *
 evhttp_request_get_output_buffer(struct evhttp_request *req) {
   return &req->output_buffer;
 }
 
-static struct evbuffer *
+CAH_MOCK_STUB_FN struct evbuffer *
 evhttp_request_get_input_buffer(struct evhttp_request *req) {
   return &req->input_buffer;
 }
 
-static int evhttp_request_get_response_code(const struct evhttp_request *req) {
+CAH_MOCK_STUB_FN int
+evhttp_request_get_response_code(const struct evhttp_request *req) {
   return req ? req->response_code : 0;
 }
 
-static int evhttp_add_header(struct evkeyvalq *headers, const char *key,
-                             const char *val) {
+CAH_MOCK_STUB_FN int evhttp_add_header(struct evkeyvalq *headers,
+                                       const char *key, const char *val) {
   char *_ast_strdup_k = NULL;
   char *_ast_strdup_v = NULL;
   c_abstract_http_error_t rck, rcv;
@@ -308,7 +325,8 @@ static int evhttp_add_header(struct evkeyvalq *headers, const char *key,
   return 0;
 }
 
-static int evbuffer_add(struct evbuffer *buf, const void *data, size_t datlen) {
+CAH_MOCK_STUB_FN int evbuffer_add(struct evbuffer *buf, const void *data,
+                                  size_t datlen) {
   char *new_data;
   size_t new_cap;
   if (!buf || !data || datlen == 0) {
@@ -333,12 +351,12 @@ static int evbuffer_add(struct evbuffer *buf, const void *data, size_t datlen) {
   return 0;
 }
 
-static size_t evbuffer_get_length(const struct evbuffer *buf) {
+CAH_MOCK_STUB_FN size_t evbuffer_get_length(const struct evbuffer *buf) {
   return buf ? buf->len : 0;
 }
 
-static int evbuffer_remove(struct evbuffer *buf, void *data_out,
-                           size_t datlen) {
+CAH_MOCK_STUB_FN int evbuffer_remove(struct evbuffer *buf, void *data_out,
+                                     size_t datlen) {
   size_t to_copy;
   if (!buf || !data_out || datlen == 0 || buf->len == 0) {
     return 0;
@@ -352,9 +370,9 @@ static int evbuffer_remove(struct evbuffer *buf, void *data_out,
   return (int)to_copy;
 }
 
-static int evhttp_make_request(struct evhttp_connection *conn,
-                               struct evhttp_request *req, int type,
-                               const char *uri) {
+CAH_MOCK_STUB_FN int evhttp_make_request(struct evhttp_connection *conn,
+                                         struct evhttp_request *req, int type,
+                                         const char *uri) {
   struct mock_libevent_pending *p;
   if (g_mock_libevent_make_req_fail) {
     return -1;
@@ -386,8 +404,8 @@ static int evhttp_make_request(struct evhttp_connection *conn,
   return 0;
 }
 
-static void mock_libevent_run_one(struct event_base *base,
-                                  struct mock_libevent_pending *p) {
+CAH_MOCK_STUB_FN void mock_libevent_run_one(struct event_base *base,
+                                            struct mock_libevent_pending *p) {
   const char mock_payload[] = "OK";
   if (p->conn && p->conn->port == 59999) {
     if (p->req->cb) {
@@ -454,7 +472,7 @@ static void mock_libevent_run_one(struct event_base *base,
   }
 }
 
-static int event_base_loop(struct event_base *base, int flags) {
+CAH_MOCK_STUB_FN int event_base_loop(struct event_base *base, int flags) {
   size_t i;
   int any_deferred = 0;
   if (g_mock_libevent_empty_body == 2) {
@@ -481,7 +499,7 @@ static int event_base_loop(struct event_base *base, int flags) {
   return 0;
 }
 
-static int event_base_dispatch(struct event_base *base) {
+CAH_MOCK_STUB_FN int event_base_dispatch(struct event_base *base) {
   return event_base_loop(base, 0);
 }
 

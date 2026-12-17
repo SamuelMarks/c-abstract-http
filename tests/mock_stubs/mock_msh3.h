@@ -13,6 +13,19 @@
 #include <c_abstract_http/http_types.h>
 /* clang-format on */
 
+#ifndef CAH_MOCK_STUB_FN
+#if defined(__GNUC__) || defined(__clang__)
+/** @brief Unused-safe static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __attribute__((unused))
+#elif defined(_MSC_VER) || defined(__WATCOMC__)
+/** @brief Inline static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __inline
+#else
+/** @brief Fallback static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif /* __cplusplus */
@@ -197,18 +210,18 @@ struct MSH3_REQUEST {
   size_t tx_len;
 };
 
-static MSH3_API *MsH3ApiOpen(void) {
+CAH_MOCK_STUB_FN MSH3_API *MsH3ApiOpen(void) {
   if (g_mock_msh3_api_open_fail) {
     return NULL;
   }
   return (MSH3_API *)calloc(1, sizeof(MSH3_API));
 }
 
-static void MsH3ApiClose(MSH3_API *api) { free(api); }
+CAH_MOCK_STUB_FN void MsH3ApiClose(MSH3_API *api) { free(api); }
 
-static MSH3_CONFIGURATION *MsH3ConfigurationOpen(MSH3_API *api,
-                                                 const MSH3_SETTINGS *settings,
-                                                 uint32_t settings_len) {
+CAH_MOCK_STUB_FN MSH3_CONFIGURATION *
+MsH3ConfigurationOpen(MSH3_API *api, const MSH3_SETTINGS *settings,
+                      uint32_t settings_len) {
   (void)api;
   (void)settings;
   (void)settings_len;
@@ -218,9 +231,8 @@ static MSH3_CONFIGURATION *MsH3ConfigurationOpen(MSH3_API *api,
   return (MSH3_CONFIGURATION *)calloc(1, sizeof(MSH3_CONFIGURATION));
 }
 
-static MSH3_STATUS
-MsH3ConfigurationLoadCredential(MSH3_CONFIGURATION *cfg,
-                                const MSH3_CREDENTIAL_CONFIG *cred) {
+CAH_MOCK_STUB_FN MSH3_STATUS MsH3ConfigurationLoadCredential(
+    MSH3_CONFIGURATION *cfg, const MSH3_CREDENTIAL_CONFIG *cred) {
   if (!cfg || !cred || g_mock_msh3_extra_events) {
     return 1;
   }
@@ -229,9 +241,11 @@ MsH3ConfigurationLoadCredential(MSH3_CONFIGURATION *cfg,
   return MSH3_STATUS_SUCCESS;
 }
 
-static void MsH3ConfigurationClose(MSH3_CONFIGURATION *cfg) { free(cfg); }
+CAH_MOCK_STUB_FN void MsH3ConfigurationClose(MSH3_CONFIGURATION *cfg) {
+  free(cfg);
+}
 
-static MSH3_CONNECTION *
+CAH_MOCK_STUB_FN MSH3_CONNECTION *
 MsH3ConnectionOpen(MSH3_API *api, MSH3_CONNECTION_CALLBACK cb, void *ctx) {
   MSH3_CONNECTION *conn;
   MSH3_CONNECTION_EVENT ev;
@@ -257,9 +271,10 @@ MsH3ConnectionOpen(MSH3_API *api, MSH3_CONNECTION_CALLBACK cb, void *ctx) {
   return conn;
 }
 
-static void MsH3ConnectionStart(MSH3_CONNECTION *conn, MSH3_CONFIGURATION *cfg,
-                                const char *server_name,
-                                const MSH3_ADDR *addr) {
+CAH_MOCK_STUB_FN void MsH3ConnectionStart(MSH3_CONNECTION *conn,
+                                          MSH3_CONFIGURATION *cfg,
+                                          const char *server_name,
+                                          const MSH3_ADDR *addr) {
   (void)cfg;
   (void)server_name;
   (void)addr;
@@ -268,11 +283,12 @@ static void MsH3ConnectionStart(MSH3_CONNECTION *conn, MSH3_CONFIGURATION *cfg,
   }
 }
 
-static void MsH3ConnectionClose(MSH3_CONNECTION *conn) { free(conn); }
+CAH_MOCK_STUB_FN void MsH3ConnectionClose(MSH3_CONNECTION *conn) { free(conn); }
 
-static MSH3_REQUEST *MsH3RequestOpen(MSH3_CONNECTION *conn,
-                                     MSH3_REQUEST_CALLBACK cb, void *ctx,
-                                     MSH3_REQUEST_FLAGS flags) {
+CAH_MOCK_STUB_FN MSH3_REQUEST *MsH3RequestOpen(MSH3_CONNECTION *conn,
+                                               MSH3_REQUEST_CALLBACK cb,
+                                               void *ctx,
+                                               MSH3_REQUEST_FLAGS flags) {
   MSH3_REQUEST *req;
   (void)flags;
   if (!conn || g_mock_msh3_request_open_fail) {
@@ -288,15 +304,15 @@ static MSH3_REQUEST *MsH3RequestOpen(MSH3_CONNECTION *conn,
   return req;
 }
 
-static void MsH3RequestClose(MSH3_REQUEST *req) {
+CAH_MOCK_STUB_FN void MsH3RequestClose(MSH3_REQUEST *req) {
   if (req) {
     free(req->tx_buf);
     free(req);
   }
 }
 
-static void msh3_mock_copy_bounded(char *dst, size_t cap, const char *src,
-                                   size_t len) {
+CAH_MOCK_STUB_FN void msh3_mock_copy_bounded(char *dst, size_t cap,
+                                             const char *src, size_t len) {
   size_t n = len < (cap - 1) ? len : (cap - 1);
   if (n > 0 && src) {
     memcpy(dst, src, n);
@@ -304,10 +320,11 @@ static void msh3_mock_copy_bounded(char *dst, size_t cap, const char *src,
   dst[n] = '\0';
 }
 
-static int MsH3RequestSend(MSH3_REQUEST *req, MSH3_REQUEST_SEND_FLAGS flags,
-                           const MSH3_HEADER *headers, size_t header_count,
-                           const void *data, uint32_t data_len,
-                           void *app_context) {
+CAH_MOCK_STUB_FN int MsH3RequestSend(MSH3_REQUEST *req,
+                                     MSH3_REQUEST_SEND_FLAGS flags,
+                                     const MSH3_HEADER *headers,
+                                     size_t header_count, const void *data,
+                                     uint32_t data_len, void *app_context) {
   size_t i;
   (void)app_context;
 

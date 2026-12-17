@@ -20,6 +20,19 @@ extern "C" {
 #endif
 /* clang-format on */
 
+#ifndef CAH_MOCK_STUB_FN
+#if defined(__GNUC__) || defined(__clang__)
+/** @brief Unused-safe static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __attribute__((unused))
+#elif defined(_MSC_VER) || defined(__WATCOMC__)
+/** @brief Inline static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __inline
+#else
+/** @brief Fallback static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static
+#endif
+#endif
+
 extern int g_mock_fetch_global_init_fail;
 extern int g_mock_fetch_context_init_fail;
 extern int g_mock_fetch_config_init_fail;
@@ -69,7 +82,7 @@ struct url {
 static int fetchLastErrCode = 0;
 static int fetchTimeout = 0;
 
-static struct url *fetchParseURL(const char *url_str) {
+CAH_MOCK_STUB_FN struct url *fetchParseURL(const char *url_str) {
   struct url *u;
   if (strcmp(url_str, "invalid://url") == 0) {
     return NULL;
@@ -89,15 +102,16 @@ static struct url *fetchParseURL(const char *url_str) {
   return u;
 }
 
-static void fetchFreeURL(struct url *u) { free(u); }
+CAH_MOCK_STUB_FN void fetchFreeURL(struct url *u) { free(u); }
 
 #if !defined(_WIN32) && !defined(__MSDOS__) && !defined(__DOS__) &&            \
     !defined(DOS)
 static int g_mock_fetch_open_pipe_w[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
 #endif
 
-static FILE *fetchReqHTTP(struct url *u, const char *method, const char *flags,
-                          const char *content_type, const char *body) {
+CAH_MOCK_STUB_FN FILE *fetchReqHTTP(struct url *u, const char *method,
+                                    const char *flags, const char *content_type,
+                                    const char *body) {
   FILE *f;
   (void)method;
   (void)flags;

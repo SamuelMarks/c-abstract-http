@@ -821,6 +821,11 @@ endfunction()
 # ------------------------------------------------------------------------------
 set(_CAH_CORE_SOURCES
     src/http_types.c
+    src/http_cookie.c
+    src/http_auth.c
+    src/http_oauth2_flow.c
+    src/http_client.c
+    src/http_client_multi.c
     src/http_fs.c
     $<$<BOOL:${C_ABSTRACT_HTTP_MULTIPLATFORM_INTEGRATION}>:src/cmp_integration.c>
     src/event_loop.c
@@ -831,8 +836,14 @@ set(_CAH_CORE_SOURCES
     src/process.c
     src/transport.c
     src/crypto_utils.c
+    src/crypto_tls_providers.c
+    src/crypto_tls_os.c
+    src/crypto_x509_h3.c
     src/http_raw.c
-    $<$<BOOL:${C_ABSTRACT_HTTP_ENABLE_WEBSOCKETS}>:src/http_ws.c>
+    src/http_raw_wire.c
+    src/http_raw_send.c
+    src/http_raw_multi.c
+    $<$<BOOL:${C_ABSTRACT_HTTP_ENABLE_WEBSOCKETS}>:src/http_ws_parser.c;src/http_ws_upgrade.c;src/http_ws.c>
     $<$<BOOL:${C_ABSTRACT_HTTP_ENABLE_SSE}>:src/http_sse.c>
 )
 set(_CAH_BACKEND_SOURCES "")
@@ -962,12 +973,12 @@ if(EMSCRIPTEN)
     list(APPEND _CAH_BACKEND_SOURCES src/http_wasm.c)
     list(APPEND _CAH_PUB_LINK_OPTS "SHELL:-s FETCH=1")
 elseif(C_ABSTRACT_HTTP_USE_LIBUV)
-    list(APPEND _CAH_BACKEND_SOURCES src/http_libuv.c)
+    list(APPEND _CAH_BACKEND_SOURCES src/http_libuv.c src/http_libuv_codec.c src/http_libuv_multi.c)
     c_abstract_http_resolve_dependency(libuv https://github.com/libuv/libuv.git v1.48.0)
     list(APPEND _CAH_DEP_LIBS uv_a $<$<BOOL:${WIN32}>:psapi;userenv;iphlpapi;ws2_32>)
     list(APPEND _CAH_PUB_DEFS C_ABSTRACT_HTTP_USE_LIBUV)
 elseif(C_ABSTRACT_HTTP_USE_LIBEVENT)
-    list(APPEND _CAH_BACKEND_SOURCES src/http_libevent.c)
+    list(APPEND _CAH_BACKEND_SOURCES src/http_libevent.c src/http_libevent_multi.c)
     if(C_ABSTRACT_HTTP_USE_OPENSSL OR C_ABSTRACT_HTTP_USE_LIBRESSL OR C_ABSTRACT_HTTP_USE_BORINGSSL)
         set(EVENT__DISABLE_OPENSSL OFF CACHE BOOL "" FORCE)
     else()
@@ -1025,6 +1036,9 @@ elseif(C_ABSTRACT_HTTP_USE_MSH3 OR C_ABSTRACT_HTTP_USE_XQUIC OR C_ABSTRACT_HTTP_
             list(GET _qparts 2 _qrepo)
             list(GET _qparts 3 _qtag)
             list(APPEND _CAH_BACKEND_SOURCES "src/http_${_qpkg}.c")
+            if("${_qopt}" STREQUAL "LSQUIC")
+                list(APPEND _CAH_BACKEND_SOURCES "src/http_lsquic_h3.c")
+            endif()
             c_abstract_http_resolve_dependency("${_qpkg}" "${_qrepo}" "${_qtag}")
             list(APPEND _CAH_DEP_LIBS "${_qpkg}")
             list(APPEND _CAH_PUB_DEFS C_ABSTRACT_HTTP_USE_${_qopt} C_ABSTRACT_HTTP_HAVE_REAL_${_qopt})
@@ -1034,7 +1048,7 @@ elseif(C_ABSTRACT_HTTP_USE_MSH3 OR C_ABSTRACT_HTTP_USE_XQUIC OR C_ABSTRACT_HTTP_
     unset(_quic_spec)
     unset(_qparts)
 elseif(C_ABSTRACT_HTTP_USE_NGHTTP3)
-    list(APPEND _CAH_BACKEND_SOURCES src/http_nghttp3.c)
+    list(APPEND _CAH_BACKEND_SOURCES src/http_nghttp3.c src/http_nghttp3_udp.c src/http_nghttp3_multi.c)
     c_abstract_http_resolve_dependency(ngtcp2 https://github.com/ngtcp2/ngtcp2.git main)
     c_abstract_http_resolve_dependency(nghttp3 https://github.com/ngtcp2/nghttp3.git main)
     list(APPEND _CAH_DEP_LIBS nghttp3 ngtcp2)
@@ -1067,16 +1081,16 @@ elseif(C_ABSTRACT_HTTP_USE_RAW_SOCKETS)
     list(APPEND _CAH_PUB_DEFS C_ABSTRACT_HTTP_USE_RAW_SOCKETS)
 elseif(WIN32 AND NOT MINGW_TEST_CURL)
     if((MSVC AND MSVC_VERSION LESS 1600) OR C_ABSTRACT_HTTP_USE_WININET)
-        list(APPEND _CAH_BACKEND_SOURCES src/http_wininet.c)
+        list(APPEND _CAH_BACKEND_SOURCES src/win_http_common.c src/http_wininet.c)
         list(APPEND _CAH_DEP_LIBS wininet ws2_32 crypt32 advapi32 shlwapi)
         list(APPEND _CAH_PUB_DEFS C_ABSTRACT_HTTP_USE_WININET)
     else()
-        list(APPEND _CAH_BACKEND_SOURCES src/http_winhttp.c)
+        list(APPEND _CAH_BACKEND_SOURCES src/win_http_common.c src/http_winhttp.c)
         list(APPEND _CAH_DEP_LIBS winhttp wininet ws2_32 crypt32 advapi32 shlwapi bcrypt)
         list(APPEND _CAH_PUB_DEFS C_ABSTRACT_HTTP_USE_WINHTTP)
     endif()
 elseif(APPLE AND CMAKE_C_COMPILER_ID MATCHES "Clang|AppleClang")
-    list(APPEND _CAH_BACKEND_SOURCES src/http_apple.c)
+    list(APPEND _CAH_BACKEND_SOURCES src/http_apple.c src/http_apple_urlsession.c src/http_apple_cfstream.c)
     list(APPEND _CAH_PUB_DEFS C_ABSTRACT_HTTP_USE_APPLE)
     if(C_ABSTRACT_HTTP_APPLE_USE_NSURLSESSION)
         list(APPEND _CAH_PRIV_DEFS C_ABSTRACT_HTTP_APPLE_USE_NSURLSESSION=1)
@@ -1264,11 +1278,18 @@ if(BUILD_TESTING_${PROJECT_NAME} AND BUILD_TESTING)
             src/http_msh3.c
             src/http_xquic.c
             src/http_lsquic.c
+            src/http_lsquic_h3.c
             src/http_nghttp3.c
+            src/http_nghttp3_udp.c
+            src/http_nghttp3_multi.c
             src/http_fetch.c
             src/http_libsoup3.c
             src/http_libevent.c
+            src/http_libevent_multi.c
             src/http_libuv.c
+            src/http_libuv_codec.c
+            src/http_libuv_multi.c
+            src/win_http_common.c
             src/http_winhttp.c
             src/http_wininet.c
             tests/mock_alloc.c

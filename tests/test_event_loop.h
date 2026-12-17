@@ -1222,12 +1222,12 @@ TEST test_event_loop_additional_coverage(void) {
   {
     int cancel_id = 0;
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
-              http_loop_add_timer(loop, 50, timer_dummy_cb, NULL, &cancel_id));
+              http_loop_add_timer(loop, 20, timer_dummy_cb, NULL, &cancel_id));
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS,
-              http_loop_add_timer(loop, 20, timer_stop_cb, NULL, NULL));
+              http_loop_add_timer(loop, 50, timer_stop_cb, NULL, NULL));
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_cancel_timer(loop, cancel_id));
     g_mock_time_jump = 1;
-    g_mock_time_jump_count = 0;
+    g_mock_time_jump_count = 1;
     ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_loop_run(loop));
     g_mock_time_jump = 0;
   }

@@ -18,6 +18,19 @@ extern "C" {
 #include <c_abstract_http/http_types.h>
 /* clang-format on */
 
+#ifndef CAH_MOCK_STUB_FN
+#if defined(__GNUC__) || defined(__clang__)
+/** @brief Unused-safe static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __attribute__((unused))
+#elif defined(_MSC_VER) || defined(__WATCOMC__)
+/** @brief Inline static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __inline
+#else
+/** @brief Fallback static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static
+#endif
+#endif
+
 extern int g_mock_libsoup3_global_init_fail;
 extern int g_mock_libsoup3_context_init_fail;
 extern int g_mock_libsoup3_config_init_fail;
@@ -166,7 +179,7 @@ typedef struct SoupSession SoupSession;
 
 static SoupSession *g_mock_active_soup_session = NULL;
 
-static SoupSession *soup_session_new(void) {
+CAH_MOCK_STUB_FN SoupSession *soup_session_new(void) {
   SoupSession *s;
   if (g_mock_libsoup3_session_new_fail) {
     return NULL;
@@ -178,7 +191,8 @@ static SoupSession *soup_session_new(void) {
   return s;
 }
 
-static SoupMessage *soup_message_new(const char *method, const char *uri) {
+CAH_MOCK_STUB_FN SoupMessage *soup_message_new(const char *method,
+                                               const char *uri) {
   SoupMessage *msg;
   if (g_mock_libsoup3_msg_new_fail == 1) {
     return NULL;
@@ -208,11 +222,13 @@ static SoupMessage *soup_message_new(const char *method, const char *uri) {
   return msg;
 }
 
-static SoupMessageHeaders *soup_message_get_request_headers(SoupMessage *msg) {
+CAH_MOCK_STUB_FN SoupMessageHeaders *
+soup_message_get_request_headers(SoupMessage *msg) {
   return &msg->headers;
 }
 
-static SoupMessageHeaders *soup_message_get_response_headers(SoupMessage *msg) {
+CAH_MOCK_STUB_FN SoupMessageHeaders *
+soup_message_get_response_headers(SoupMessage *msg) {
   return &msg->resp_headers;
 }
 
@@ -230,8 +246,9 @@ static void soup_message_headers_foreach(SoupMessageHeaders *hdrs,
   }
 }
 
-static void soup_message_headers_append(SoupMessageHeaders *hdrs,
-                                        const char *name, const char *value) {
+CAH_MOCK_STUB_FN void soup_message_headers_append(SoupMessageHeaders *hdrs,
+                                                  const char *name,
+                                                  const char *value) {
   if (c_abstract_http_strdup(name, &hdrs->keys[hdrs->count]) !=
       C_ABSTRACT_HTTP_SUCCESS)
     return;
@@ -244,7 +261,7 @@ static void soup_message_headers_append(SoupMessageHeaders *hdrs,
   hdrs->count++;
 }
 
-static GBytes *g_bytes_new(const void *data, size_t size) {
+CAH_MOCK_STUB_FN GBytes *g_bytes_new(const void *data, size_t size) {
   GBytes *b = (GBytes *)calloc(1, sizeof(GBytes));
   if (!b || g_mock_libsoup3_msg_new_fail == 3) {
     free(b);
@@ -260,7 +277,7 @@ static GBytes *g_bytes_new(const void *data, size_t size) {
   return b;
 }
 
-static gconstpointer g_bytes_get_data(GBytes *bytes, gsize *size) {
+CAH_MOCK_STUB_FN gconstpointer g_bytes_get_data(GBytes *bytes, gsize *size) {
   if (!bytes) {
     if (size) {
       *size = 0;
@@ -273,29 +290,28 @@ static gconstpointer g_bytes_get_data(GBytes *bytes, gsize *size) {
   return bytes->data;
 }
 
-static void g_bytes_unref(GBytes *bytes) {
+CAH_MOCK_STUB_FN void g_bytes_unref(GBytes *bytes) {
   if (bytes) {
     free(bytes->data);
     free(bytes);
   }
 }
 
-static void soup_message_set_request_body_from_bytes(SoupMessage *msg,
-                                                     const char *content_type,
-                                                     GBytes *bytes) {
+CAH_MOCK_STUB_FN void soup_message_set_request_body_from_bytes(
+    SoupMessage *msg, const char *content_type, GBytes *bytes) {
   (void)content_type;
   msg->request_body = bytes;
 }
 
-static GByteArray *g_byte_array_new(void) {
+CAH_MOCK_STUB_FN GByteArray *g_byte_array_new(void) {
   if (g_mock_libsoup3_msg_new_fail == 4) {
     return NULL;
   }
   return (GByteArray *)calloc(1, sizeof(GByteArray));
 }
 
-static GByteArray *g_byte_array_append(GByteArray *arr, const guint8 *data,
-                                       guint len) {
+CAH_MOCK_STUB_FN GByteArray *
+g_byte_array_append(GByteArray *arr, const guint8 *data, guint len) {
   if (arr->len + len > arr->cap) {
     size_t new_cap = arr->cap == 0 ? 128 : arr->cap * 2;
     while (new_cap < arr->len + len) {
@@ -309,7 +325,8 @@ static GByteArray *g_byte_array_append(GByteArray *arr, const guint8 *data,
   return arr;
 }
 
-static guint8 *g_byte_array_free(GByteArray *arr, gboolean free_segment) {
+CAH_MOCK_STUB_FN guint8 *g_byte_array_free(GByteArray *arr,
+                                           gboolean free_segment) {
   if (arr) {
     if (free_segment && arr->data) {
       free(arr->data);
@@ -319,7 +336,7 @@ static guint8 *g_byte_array_free(GByteArray *arr, gboolean free_segment) {
   return NULL;
 }
 
-static GBytes *g_byte_array_free_to_bytes(GByteArray *arr) {
+CAH_MOCK_STUB_FN GBytes *g_byte_array_free_to_bytes(GByteArray *arr) {
   GBytes *b;
   if (!arr) {
     return NULL;
@@ -383,7 +400,7 @@ static void g_object_set(void *obj, const char *first_property_name, ...) {
   va_end(args);
 }
 
-static void g_object_unref(void *obj) {
+CAH_MOCK_STUB_FN void g_object_unref(void *obj) {
   if (obj) {
     int kind = *(int *)obj;
     if (kind == 1) {
@@ -421,21 +438,22 @@ static void g_object_unref(void *obj) {
   }
 }
 
-static void g_error_free(GError *error) {
+CAH_MOCK_STUB_FN void g_error_free(GError *error) {
   if (error) {
     free(error->message);
     free(error);
   }
 }
 
-static gboolean g_error_matches(const GError *error, int domain, int code) {
+CAH_MOCK_STUB_FN gboolean g_error_matches(const GError *error, int domain,
+                                          int code) {
   if (!error) {
     return FALSE;
   }
   return (error->domain == domain && error->code == code);
 }
 
-static GUri *g_uri_parse(const char *uri, int flags, GError **error) {
+CAH_MOCK_STUB_FN GUri *g_uri_parse(const char *uri, int flags, GError **error) {
   GUri *u;
   (void)flags;
   (void)error;
@@ -456,29 +474,30 @@ static GUri *g_uri_parse(const char *uri, int flags, GError **error) {
   return u;
 }
 
-static void g_uri_unref(GUri *uri) {
+CAH_MOCK_STUB_FN void g_uri_unref(GUri *uri) {
   if (uri) {
     free(uri->uri_string);
     free(uri);
   }
 }
 
-static guint soup_message_get_status(const SoupMessage *msg) {
+CAH_MOCK_STUB_FN guint soup_message_get_status(const SoupMessage *msg) {
   return msg->status_code;
 }
 
-static void soup_message_set_flags(SoupMessage *msg, unsigned int flags) {
+CAH_MOCK_STUB_FN void soup_message_set_flags(SoupMessage *msg,
+                                             unsigned int flags) {
   if (msg) {
     msg->flags = flags;
   }
 }
 
-static GMainContext *g_main_context_default(void) {
+CAH_MOCK_STUB_FN GMainContext *g_main_context_default(void) {
   static GMainContext g_def_ctx = {0};
   return &g_def_ctx;
 }
 
-static GCancellable *g_cancellable_new(void) {
+CAH_MOCK_STUB_FN GCancellable *g_cancellable_new(void) {
   GCancellable *c = (GCancellable *)calloc(1, sizeof(GCancellable));
   if (c) {
     c->obj_kind = 3;
@@ -486,17 +505,15 @@ static GCancellable *g_cancellable_new(void) {
   return c;
 }
 
-static void g_cancellable_cancel(GCancellable *cancellable) {
+CAH_MOCK_STUB_FN void g_cancellable_cancel(GCancellable *cancellable) {
   if (cancellable) {
     cancellable->cancelled = 1;
   }
 }
 
-static void soup_session_send_and_read_async(SoupSession *session,
-                                             SoupMessage *msg, int io_priority,
-                                             void *cancellable,
-                                             GAsyncReadyCallback callback,
-                                             void *user_data) {
+CAH_MOCK_STUB_FN void soup_session_send_and_read_async(
+    SoupSession *session, SoupMessage *msg, int io_priority, void *cancellable,
+    GAsyncReadyCallback callback, void *user_data) {
   struct mock_soup_async_item *it;
   (void)io_priority;
   if (!session || session->async_count >= 32) {
@@ -517,16 +534,16 @@ static GBytes *soup_session_send_and_read(SoupSession *session,
                                           SoupMessage *msg, void *cancellable,
                                           GError **error);
 
-static GBytes *soup_session_send_and_read_finish(SoupSession *session,
-                                                 GAsyncResult *result,
-                                                 GError **error) {
+CAH_MOCK_STUB_FN GBytes *soup_session_send_and_read_finish(SoupSession *session,
+                                                           GAsyncResult *result,
+                                                           GError **error) {
   SoupMessage *msg = (SoupMessage *)result;
   return soup_session_send_and_read(session, msg, msg ? msg->cancellable : NULL,
                                     error);
 }
 
-static gboolean g_main_context_iteration(GMainContext *context,
-                                         gboolean may_block) {
+CAH_MOCK_STUB_FN gboolean g_main_context_iteration(GMainContext *context,
+                                                   gboolean may_block) {
   size_t i;
   gboolean dispatched = FALSE;
   SoupSession *s = g_mock_active_soup_session;
@@ -567,9 +584,10 @@ static gboolean g_main_context_iteration(GMainContext *context,
   return dispatched;
 }
 
-static GBytes *soup_session_send_and_read(SoupSession *session,
-                                          SoupMessage *msg, void *cancellable,
-                                          GError **error) {
+CAH_MOCK_STUB_FN GBytes *soup_session_send_and_read(SoupSession *session,
+                                                    SoupMessage *msg,
+                                                    void *cancellable,
+                                                    GError **error) {
   c_abstract_http_error_t rc;
   (void)session;
   *error = NULL;

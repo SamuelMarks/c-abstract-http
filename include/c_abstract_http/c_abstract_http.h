@@ -82,6 +82,11 @@
 
 /* Core implementations */
 #include "../../src/http_types.c"
+#include "../../src/http_cookie.c"
+#include "../../src/http_auth.c"
+#include "../../src/http_oauth2_flow.c"
+#include "../../src/http_client.c"
+#include "../../src/http_client_multi.c"
 #include "../../src/http_fs.c"
 #if defined(C_ABSTRACT_HTTP_MULTIPLATFORM_INTEGRATION) || !defined(C_ABSTRACT_HTTP_NO_MULTIPLATFORM_INTEGRATION)
 #include "../../src/cmp_integration.c"
@@ -94,9 +99,17 @@
 #include "../../src/process.c"
 #include "../../src/transport.c"
 #include "../../src/crypto_utils.c"
+#include "../../src/crypto_tls_providers.c"
+#include "../../src/crypto_tls_os.c"
+#include "../../src/crypto_x509_h3.c"
 #include "../../src/http_raw.c"
+#include "../../src/http_raw_wire.c"
+#include "../../src/http_raw_send.c"
+#include "../../src/http_raw_multi.c"
 
 #ifdef C_ABSTRACT_HTTP_ENABLE_WEBSOCKETS
+#include "../../src/http_ws_parser.c"
+#include "../../src/http_ws_upgrade.c"
 #include "../../src/http_ws.c"
 #endif
 #ifdef C_ABSTRACT_HTTP_ENABLE_SSE
@@ -111,28 +124,39 @@
 #elif defined(C_ABSTRACT_HTTP_USE_XQUIC)
 #include "../../src/http_xquic.c"
 #elif defined(C_ABSTRACT_HTTP_USE_LSQUIC)
+#include "../../src/http_lsquic_h3.c"
 #include "../../src/http_lsquic.c"
 #elif defined(C_ABSTRACT_HTTP_USE_NGHTTP3)
+#include "../../src/http_nghttp3_udp.c"
 #include "../../src/http_nghttp3.c"
+#include "../../src/http_nghttp3_multi.c"
 #elif defined(C_ABSTRACT_HTTP_USE_LIBSOUP3)
 #include "../../src/http_libsoup3.c"
 #elif defined(C_ABSTRACT_HTTP_USE_LIBUV)
+#include "../../src/http_libuv_codec.c"
+#include "../../src/http_libuv_multi.c"
 #include "../../src/http_libuv.c"
 #elif defined(C_ABSTRACT_HTTP_USE_LIBEVENT)
 #include "../../src/http_libevent.c"
+#include "../../src/http_libevent_multi.c"
 #elif defined(C_ABSTRACT_HTTP_USE_LIBFETCH)
 #include "../../src/http_fetch.c"
 #elif defined(C_ABSTRACT_HTTP_USE_RAW_SOCKETS)
 /* http_raw.c already included above */
 #elif defined(C_ABSTRACT_HTTP_USE_WININET)
+#include "../../src/win_http_common.c"
 #include "../../src/http_wininet.c"
 #elif defined(C_ABSTRACT_HTTP_USE_WINHTTP)
+#include "../../src/win_http_common.c"
 #include "../../src/http_winhttp.c"
 #elif defined(C_ABSTRACT_HTTP_USE_APPLE)
 #include "../../src/http_apple.c"
+#include "../../src/http_apple_urlsession.c"
+#include "../../src/http_apple_cfstream.c"
 #elif defined(C_ABSTRACT_HTTP_USE_WASM) || defined(__EMSCRIPTEN__)
 #include "../../src/http_wasm.c"
 #elif defined(_WIN32) || defined(__WIN32__) || defined(__WINDOWS__)
+#include "../../src/win_http_common.c"
 #if defined(_MSC_VER) && _MSC_VER < 1600
 #include "../../src/http_wininet.c"
 #else
@@ -140,6 +164,8 @@
 #endif
 #elif defined(__APPLE__) && defined(__clang__)
 #include "../../src/http_apple.c"
+#include "../../src/http_apple_urlsession.c"
+#include "../../src/http_apple_cfstream.c"
 #elif defined(__MSDOS__) || defined(__DOS__) || defined(DOS)
 /* http_raw.c already included above */
 #else

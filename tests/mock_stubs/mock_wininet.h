@@ -17,6 +17,19 @@
 #endif
 /* clang-format on */
 
+#ifndef CAH_MOCK_STUB_FN
+#if defined(__GNUC__) || defined(__clang__)
+/** @brief Unused-safe static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __attribute__((unused))
+#elif defined(_MSC_VER) || defined(__WATCOMC__)
+/** @brief Inline static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __inline
+#else
+/** @brief Fallback static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif /* __cplusplus */
@@ -139,15 +152,17 @@ static DWORD s_mock_wininet_last_error = 0;
 static INTERNET_STATUS_CALLBACK s_mock_wininet_status_cb = NULL;
 static DWORD_PTR s_mock_wininet_async_ctx = 0;
 
-static DWORD GetLastError(void) { return s_mock_wininet_last_error; }
+CAH_MOCK_STUB_FN DWORD GetLastError(void) { return s_mock_wininet_last_error; }
 
-static void SetLastError(DWORD dwErrCode) {
+CAH_MOCK_STUB_FN void SetLastError(DWORD dwErrCode) {
   s_mock_wininet_last_error = dwErrCode;
 }
 
-static HINTERNET InternetOpenW(const wchar_t *lpszAgent, DWORD dwAccessType,
-                               const wchar_t *lpszProxy,
-                               const wchar_t *lpszProxyBypass, DWORD dwFlags) {
+CAH_MOCK_STUB_FN HINTERNET InternetOpenW(const wchar_t *lpszAgent,
+                                         DWORD dwAccessType,
+                                         const wchar_t *lpszProxy,
+                                         const wchar_t *lpszProxyBypass,
+                                         DWORD dwFlags) {
   (void)lpszAgent;
   (void)dwAccessType;
   (void)lpszProxy;
@@ -161,9 +176,8 @@ static HINTERNET InternetOpenW(const wchar_t *lpszAgent, DWORD dwAccessType,
   return (HINTERNET)(size_t)201;
 }
 
-static INTERNET_STATUS_CALLBACK
-InternetSetStatusCallbackW(HINTERNET hInternet,
-                           INTERNET_STATUS_CALLBACK lpfnInternetCallback) {
+CAH_MOCK_STUB_FN INTERNET_STATUS_CALLBACK InternetSetStatusCallbackW(
+    HINTERNET hInternet, INTERNET_STATUS_CALLBACK lpfnInternetCallback) {
   INTERNET_STATUS_CALLBACK prev = s_mock_wininet_status_cb;
   (void)hInternet;
   if (g_mock_wininet_open_fail == 2 && lpfnInternetCallback != NULL) {
@@ -173,7 +187,7 @@ InternetSetStatusCallbackW(HINTERNET hInternet,
   return prev;
 }
 
-static BOOL InternetCloseHandle(HINTERNET hInternet) {
+CAH_MOCK_STUB_FN BOOL InternetCloseHandle(HINTERNET hInternet) {
   if (hInternet == (HINTERNET)(size_t)301) {
     s_mock_wininet_status_cb = NULL;
     s_mock_wininet_async_ctx = 0;
@@ -190,8 +204,8 @@ static BOOL InternetCloseHandle(HINTERNET hInternet) {
   return 1;
 }
 
-static BOOL InternetSetOption(HINTERNET hInternet, DWORD dwOption,
-                              LPVOID lpBuffer, DWORD dwBufferLength) {
+CAH_MOCK_STUB_FN BOOL InternetSetOption(HINTERNET hInternet, DWORD dwOption,
+                                        LPVOID lpBuffer, DWORD dwBufferLength) {
   if (hInternet || dwOption || lpBuffer || dwBufferLength) {
   }
   if (g_mock_wininet_set_option_fail) {
@@ -201,8 +215,9 @@ static BOOL InternetSetOption(HINTERNET hInternet, DWORD dwOption,
 }
 
 #if !defined(_WIN32)
-static BOOL InternetQueryOption(HINTERNET hInternet, DWORD dwOption,
-                                LPVOID lpBuffer, LPDWORD lpdwBufferLength) {
+CAH_MOCK_STUB_FN BOOL InternetQueryOption(HINTERNET hInternet, DWORD dwOption,
+                                          LPVOID lpBuffer,
+                                          LPDWORD lpdwBufferLength) {
   static const unsigned char k_bad_der[] = {0x30, 0x00};
   if (hInternet) {
   }
@@ -251,8 +266,9 @@ static BOOL InternetQueryOption(HINTERNET hInternet, DWORD dwOption,
 }
 #endif
 
-static BOOL InternetSetOptionA(HINTERNET hInternet, DWORD dwOption,
-                               LPVOID lpBuffer, DWORD dwBufferLength) {
+CAH_MOCK_STUB_FN BOOL InternetSetOptionA(HINTERNET hInternet, DWORD dwOption,
+                                         LPVOID lpBuffer,
+                                         DWORD dwBufferLength) {
   (void)hInternet;
   (void)dwOption;
   (void)lpBuffer;
@@ -267,8 +283,9 @@ static BOOL InternetSetOptionA(HINTERNET hInternet, DWORD dwOption,
   return 1;
 }
 
-static BOOL InternetCrackUrlW(const wchar_t *lpszUrl, DWORD dwUrlLength,
-                              DWORD dwFlags, URL_COMPONENTSW *lpUrlComponents) {
+CAH_MOCK_STUB_FN BOOL InternetCrackUrlW(const wchar_t *lpszUrl,
+                                        DWORD dwUrlLength, DWORD dwFlags,
+                                        URL_COMPONENTSW *lpUrlComponents) {
   const wchar_t *p;
   const wchar_t *host_start;
   const wchar_t *host_end;
@@ -335,12 +352,13 @@ static BOOL InternetCrackUrlW(const wchar_t *lpszUrl, DWORD dwUrlLength,
   return 1;
 }
 
-static HINTERNET InternetConnectW(HINTERNET hInternet,
-                                  const wchar_t *lpszServerName,
-                                  INTERNET_PORT nServerPort,
-                                  const wchar_t *lpszUsername,
-                                  const wchar_t *lpszPassword, DWORD dwService,
-                                  DWORD dwFlags, DWORD_PTR dwContext) {
+CAH_MOCK_STUB_FN HINTERNET InternetConnectW(HINTERNET hInternet,
+                                            const wchar_t *lpszServerName,
+                                            INTERNET_PORT nServerPort,
+                                            const wchar_t *lpszUsername,
+                                            const wchar_t *lpszPassword,
+                                            DWORD dwService, DWORD dwFlags,
+                                            DWORD_PTR dwContext) {
   (void)lpszServerName;
   (void)nServerPort;
   (void)lpszUsername;
@@ -357,12 +375,10 @@ static HINTERNET InternetConnectW(HINTERNET hInternet,
   return (HINTERNET)(size_t)202;
 }
 
-static HINTERNET HttpOpenRequestW(HINTERNET hConnect, const wchar_t *lpszVerb,
-                                  const wchar_t *lpszObjectName,
-                                  const wchar_t *lpszVersion,
-                                  const wchar_t *lpszReferrer,
-                                  const wchar_t **lplpszAcceptTypes,
-                                  DWORD dwFlags, DWORD_PTR dwContext) {
+CAH_MOCK_STUB_FN HINTERNET HttpOpenRequestW(
+    HINTERNET hConnect, const wchar_t *lpszVerb, const wchar_t *lpszObjectName,
+    const wchar_t *lpszVersion, const wchar_t *lpszReferrer,
+    const wchar_t **lplpszAcceptTypes, DWORD dwFlags, DWORD_PTR dwContext) {
   (void)lpszVerb;
   (void)lpszObjectName;
   (void)lpszVersion;
@@ -379,9 +395,10 @@ static HINTERNET HttpOpenRequestW(HINTERNET hConnect, const wchar_t *lpszVerb,
   return (HINTERNET)(size_t)203;
 }
 
-static BOOL HttpAddRequestHeadersW(HINTERNET hRequest,
-                                   const wchar_t *lpszHeaders,
-                                   DWORD dwHeadersLength, DWORD dwModifiers) {
+CAH_MOCK_STUB_FN BOOL HttpAddRequestHeadersW(HINTERNET hRequest,
+                                             const wchar_t *lpszHeaders,
+                                             DWORD dwHeadersLength,
+                                             DWORD dwModifiers) {
   (void)hRequest;
   (void)lpszHeaders;
   (void)dwHeadersLength;
@@ -392,10 +409,10 @@ static BOOL HttpAddRequestHeadersW(HINTERNET hRequest,
   return 1;
 }
 
-static BOOL HttpSendRequestExW(HINTERNET hRequest,
-                               INTERNET_BUFFERSW *lpBuffersIn,
-                               INTERNET_BUFFERSW *lpBuffersOut, DWORD dwFlags,
-                               DWORD dwContext) {
+CAH_MOCK_STUB_FN BOOL HttpSendRequestExW(HINTERNET hRequest,
+                                         INTERNET_BUFFERSW *lpBuffersIn,
+                                         INTERNET_BUFFERSW *lpBuffersOut,
+                                         DWORD dwFlags, DWORD dwContext) {
   (void)hRequest;
   (void)lpBuffersIn;
   (void)lpBuffersOut;
@@ -407,9 +424,9 @@ static BOOL HttpSendRequestExW(HINTERNET hRequest,
   return 1;
 }
 
-static BOOL InternetWriteFile(HINTERNET hFile, LPCVOID lpBuffer,
-                              DWORD dwNumberOfBytesToWrite,
-                              LPDWORD lpdwNumberOfBytesWritten) {
+CAH_MOCK_STUB_FN BOOL InternetWriteFile(HINTERNET hFile, LPCVOID lpBuffer,
+                                        DWORD dwNumberOfBytesToWrite,
+                                        LPDWORD lpdwNumberOfBytesWritten) {
   (void)hFile;
   (void)lpBuffer;
   if (g_mock_wininet_write_file_fail) {
@@ -419,8 +436,9 @@ static BOOL InternetWriteFile(HINTERNET hFile, LPCVOID lpBuffer,
   return 1;
 }
 
-static BOOL HttpEndRequestW(HINTERNET hRequest, INTERNET_BUFFERSW *lpBuffersOut,
-                            DWORD dwFlags, DWORD dwContext) {
+CAH_MOCK_STUB_FN BOOL HttpEndRequestW(HINTERNET hRequest,
+                                      INTERNET_BUFFERSW *lpBuffersOut,
+                                      DWORD dwFlags, DWORD dwContext) {
   (void)hRequest;
   (void)lpBuffersOut;
   (void)dwFlags;
@@ -431,9 +449,10 @@ static BOOL HttpEndRequestW(HINTERNET hRequest, INTERNET_BUFFERSW *lpBuffersOut,
   return 1;
 }
 
-static BOOL HttpSendRequestW(HINTERNET hRequest, const wchar_t *lpszHeaders,
-                             DWORD dwHeadersLength, LPVOID lpOptional,
-                             DWORD dwOptionalLength) {
+CAH_MOCK_STUB_FN BOOL HttpSendRequestW(HINTERNET hRequest,
+                                       const wchar_t *lpszHeaders,
+                                       DWORD dwHeadersLength, LPVOID lpOptional,
+                                       DWORD dwOptionalLength) {
   (void)lpszHeaders;
   (void)dwHeadersLength;
   (void)lpOptional;
@@ -469,9 +488,9 @@ static BOOL HttpSendRequestW(HINTERNET hRequest, const wchar_t *lpszHeaders,
   return 1;
 }
 
-static BOOL HttpQueryInfoW(HINTERNET hRequest, DWORD dwInfoLevel,
-                           LPVOID lpBuffer, LPDWORD lpdwBufferLength,
-                           LPDWORD lpdwIndex) {
+CAH_MOCK_STUB_FN BOOL HttpQueryInfoW(HINTERNET hRequest, DWORD dwInfoLevel,
+                                     LPVOID lpBuffer, LPDWORD lpdwBufferLength,
+                                     LPDWORD lpdwIndex) {
   (void)hRequest;
   (void)lpdwIndex;
   if (g_mock_wininet_query_info_fail) {
@@ -520,9 +539,9 @@ static BOOL HttpQueryInfoW(HINTERNET hRequest, DWORD dwInfoLevel,
   return 0;
 }
 
-static BOOL InternetReadFile(HINTERNET hFile, LPVOID lpBuffer,
-                             DWORD dwNumberOfBytesToRead,
-                             LPDWORD lpdwNumberOfBytesRead) {
+CAH_MOCK_STUB_FN BOOL InternetReadFile(HINTERNET hFile, LPVOID lpBuffer,
+                                       DWORD dwNumberOfBytesToRead,
+                                       LPDWORD lpdwNumberOfBytesRead) {
   (void)hFile;
   if (g_mock_wininet_read_file_fail) {
     return 0;

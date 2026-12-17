@@ -29,10 +29,10 @@ A zero-GUI, cross-platform, strict ISO C89 (ANSI C / C90) abstract networking an
 
 ### Default OS / Platform Transports
 When no explicit `-DC_ABSTRACT_HTTP_USE_*` backend override is set, CMake selects the native platform transport:
-- **Windows (`WIN32`)**: `WinHTTP` (`http_winhttp.c`) by default; `WinINet` (`http_wininet.c`) on legacy MSVC (`_MSC_VER < 1600`) or when `-DC_ABSTRACT_HTTP_USE_WININET=ON`.
-- **macOS & iOS (`APPLE` with Clang)**: Apple `CFNetwork` / modern `NSURLSession` pure-C Objective-C runtime bridge (`http_apple.c`; `NSURLSession` auto-enabled on `MACOSX_DEPLOYMENT_TARGET >= 10.11` or via `-DC_ABSTRACT_HTTP_APPLE_USE_NSURLSESSION=ON`, and selectable per context on `< 10.11` via `http_apple_set_use_nsurlsession`).
+- **Windows (`WIN32`)**: `WinHTTP` (`http_winhttp.c`, `win_http_common.c`) by default; `WinINet` (`http_wininet.c`, `win_http_common.c`) on legacy MSVC (`_MSC_VER < 1600`) or when `-DC_ABSTRACT_HTTP_USE_WININET=ON`.
+- **macOS & iOS (`APPLE` with Clang)**: Apple `CFNetwork` / modern `NSURLSession` pure-C Objective-C runtime bridge (`http_apple.c`, `http_apple_urlsession.c`, `http_apple_cfstream.c`; `NSURLSession` auto-enabled on `MACOSX_DEPLOYMENT_TARGET >= 10.11` or via `-DC_ABSTRACT_HTTP_APPLE_USE_NSURLSESSION=ON`, and selectable per context on `< 10.11` via `http_apple_set_use_nsurlsession`).
 - **WebAssembly (`EMSCRIPTEN`)**: Emscripten Fetch API (`http_wasm.c`).
-- **MS-DOS (`CMAKE_SYSTEM_NAME=DOS`)**: Raw TCP HTTP/1.1 client (`http_raw.c`, with optional Watt-32 TCP/IP via `-DC_ABSTRACT_HTTP_DOS_WATT32=ON`).
+- **MS-DOS (`CMAKE_SYSTEM_NAME=DOS`)**: Raw TCP HTTP/1.1 client (`http_raw*.c`, with optional Watt-32 TCP/IP via `-DC_ABSTRACT_HTTP_DOS_WATT32=ON`).
 - **Linux, BSD, POSIX (and Android NDK / non-Clang macOS)**: `libcurl` (`http_curl.c`).
 
 ### Explicit Transport Overrides
@@ -40,15 +40,15 @@ On non-Emscripten targets, any platform default can be overridden at CMake confi
 - `-DC_ABSTRACT_HTTP_USE_MSH3=ON` — Microsoft `msh3` (`msquic` HTTP/3) (`http_msh3.c`)
 - `-DC_ABSTRACT_HTTP_USE_PICOQUIC=ON` — Private Octopus `picoquic` HTTP/3 (`http_picoquic.c`)
 - `-DC_ABSTRACT_HTTP_USE_XQUIC=ON` — Alibaba `xquic` HTTP/3 (`http_xquic.c`)
-- `-DC_ABSTRACT_HTTP_USE_LSQUIC=ON` — LiteSpeed `lsquic` HTTP/3 (`http_lsquic.c`)
-- `-DC_ABSTRACT_HTTP_USE_NGHTTP3=ON` — `nghttp3` + `ngtcp2` HTTP/3 (`http_nghttp3.c`)
-- `-DC_ABSTRACT_HTTP_USE_LIBUV=ON` — `libuv` async TCP/TLS HTTP client (`http_libuv.c`)
-- `-DC_ABSTRACT_HTTP_USE_LIBEVENT=ON` — `libevent` (`evhttp`) client (`http_libevent.c`)
+- `-DC_ABSTRACT_HTTP_USE_LSQUIC=ON` — LiteSpeed `lsquic` HTTP/3 (`http_lsquic.c`, `http_lsquic_h3.c`)
+- `-DC_ABSTRACT_HTTP_USE_NGHTTP3=ON` — `nghttp3` + `ngtcp2` HTTP/3 (`http_nghttp3.c`, `http_nghttp3_udp.c`, `http_nghttp3_multi.c`)
+- `-DC_ABSTRACT_HTTP_USE_LIBUV=ON` — `libuv` async TCP/TLS HTTP client (`http_libuv.c`, `http_libuv_codec.c`, `http_libuv_multi.c`)
+- `-DC_ABSTRACT_HTTP_USE_LIBEVENT=ON` — `libevent` (`evhttp`) client (`http_libevent.c`, `http_libevent_multi.c`)
 - `-DC_ABSTRACT_HTTP_USE_LIBSOUP3=ON` — GNOME `libsoup-3.0` HTTP/2 & HTTP/3 client (`http_libsoup3.c`)
 - `-DC_ABSTRACT_HTTP_USE_LIBFETCH=ON` — FreeBSD `libfetch` client (`http_fetch.c`)
-- `-DC_ABSTRACT_HTTP_USE_RAW_SOCKETS=ON` — Raw BSD/Winsock HTTP/1.1 backend with pluggable & built-in TLS hooks (`http_raw.c`)
-- `-DC_ABSTRACT_HTTP_USE_WININET=ON` — Windows `WinINet` transport (`http_wininet.c`)
-- `-DC_ABSTRACT_HTTP_DOS_WATT32=ON` — Enable Watt-32 (`<tcp.h>`) BSD sockets on MS-DOS / FreeDOS (`http_raw.c`)
+- `-DC_ABSTRACT_HTTP_USE_RAW_SOCKETS=ON` — Raw BSD/Winsock HTTP/1.1 backend with pluggable & built-in TLS hooks (`http_raw.c`, `http_raw_wire.c`, `http_raw_send.c`, `http_raw_multi.c`)
+- `-DC_ABSTRACT_HTTP_USE_WININET=ON` — Windows `WinINet` transport (`http_wininet.c`, `win_http_common.c`)
+- `-DC_ABSTRACT_HTTP_DOS_WATT32=ON` — Enable Watt-32 (`<tcp.h>`) BSD sockets on MS-DOS / FreeDOS (`http_raw*.c`)
 
 ### Cryptography & TLS Linkage Options
 Optional `-DC_ABSTRACT_HTTP_USE_<CRYPTO>=ON` flags resolve and link a specific TLS/cryptography stack — mapping `OPENSSL`/`BORINGSSL`/`LIBRESSL`, `MBEDTLS`, `WOLFSSL`, `BEARSSL`, `GNUTLS`, `SCHANNEL`, and `COMMONCRYPTO` downward into `libcurl` when building `curl` from source, providing built-in raw-socket and `wss://` WebSocket TLS hooks (`OPENSSL`/`BORINGSSL`/`LIBRESSL`/`WOLFSSL`, `MBEDTLS`, `GNUTLS`), and wiring TLS framing for `libuv`, `libevent`, and `nghttp3`:
@@ -113,7 +113,7 @@ cmake --build build
 | `WATT32_INCLUDE_DIR` | `""` | Optional Watt-32 header include directory for MS-DOS builds |
 | `WATT32_LIBRARY` | `""` | Optional Watt-32 library path (defaults to `wattcpwf` when unset) |
 | **Streaming & Integration** | | |
-| `C_ABSTRACT_HTTP_ENABLE_WEBSOCKETS` | `ON` | Build RFC 6455 WebSocket layer (`http_ws.c`, `crypto_utils.c`) |
+| `C_ABSTRACT_HTTP_ENABLE_WEBSOCKETS` | `ON` | Build RFC 6455 WebSocket layer (`http_ws*.c`, `crypto_*.c`) |
 | `C_ABSTRACT_HTTP_ENABLE_SSE` | `ON` | Build Server-Sent Events layer (`http_sse.c`) |
 | `C_ABSTRACT_HTTP_WS_MAX_FRAME_SIZE` | `1048576` | Maximum WebSocket frame payload size in bytes |
 | `C_ABSTRACT_HTTP_SSE_MAX_LINE_SIZE` | `32768` | Maximum SSE line buffer length in bytes |

@@ -19,6 +19,19 @@ extern "C" {
 #include <c89stringutils_string_extras.h>
 /* clang-format on */
 
+#ifndef CAH_MOCK_STUB_FN
+#if defined(__GNUC__) || defined(__clang__)
+/** @brief Unused-safe static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __attribute__((unused))
+#elif defined(_MSC_VER) || defined(__WATCOMC__)
+/** @brief Inline static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __inline
+#else
+/** @brief Fallback static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static
+#endif
+#endif
+
 extern int g_mock_alloc_fail;
 extern int g_mock_nghttp3_global_init_fail;
 extern int g_mock_nghttp3_context_init_fail;
@@ -121,37 +134,38 @@ struct nghttp3_conn {
   size_t stream_count;
 };
 
-static nghttp3_vec nghttp3_rcbuf_get_buf(const nghttp3_rcbuf *rcbuf) {
+CAH_MOCK_STUB_FN nghttp3_vec nghttp3_rcbuf_get_buf(const nghttp3_rcbuf *rcbuf) {
   nghttp3_vec v;
   v.base = (uint8_t *)(size_t)rcbuf->base;
   v.len = rcbuf->len;
   return v;
 }
 
-static void nghttp3_settings_default(nghttp3_settings *settings) {
+CAH_MOCK_STUB_FN void nghttp3_settings_default(nghttp3_settings *settings) {
   if (settings) {
     memset(settings, 0, sizeof(*settings));
     settings->max_field_section_size = 65536U;
   }
 }
 
-static void ngtcp2_settings_default(ngtcp2_settings *settings) {
+CAH_MOCK_STUB_FN void ngtcp2_settings_default(ngtcp2_settings *settings) {
   if (settings) {
     memset(settings, 0, sizeof(*settings));
   }
 }
 
-static void ngtcp2_transport_params_default(ngtcp2_transport_params *params) {
+CAH_MOCK_STUB_FN void
+ngtcp2_transport_params_default(ngtcp2_transport_params *params) {
   if (params) {
     memset(params, 0, sizeof(*params));
     params->initial_max_streams_bidi = 100U;
   }
 }
 
-static int ngtcp2_conn_client_new(ngtcp2_conn **pconn, const char *host,
-                                  unsigned short port,
-                                  const ngtcp2_settings *settings,
-                                  const ngtcp2_transport_params *params) {
+CAH_MOCK_STUB_FN int
+ngtcp2_conn_client_new(ngtcp2_conn **pconn, const char *host,
+                       unsigned short port, const ngtcp2_settings *settings,
+                       const ngtcp2_transport_params *params) {
   ngtcp2_conn *c;
   (void)settings;
   (void)params;
@@ -178,10 +192,11 @@ static int ngtcp2_conn_client_new(ngtcp2_conn **pconn, const char *host,
   return 0;
 }
 
-static void ngtcp2_conn_del(ngtcp2_conn *conn) { free(conn); }
+CAH_MOCK_STUB_FN void ngtcp2_conn_del(ngtcp2_conn *conn) { free(conn); }
 
-static int ngtcp2_conn_open_bidi_stream(ngtcp2_conn *conn, int64_t *pstream_id,
-                                        void *stream_user_data) {
+CAH_MOCK_STUB_FN int ngtcp2_conn_open_bidi_stream(ngtcp2_conn *conn,
+                                                  int64_t *pstream_id,
+                                                  void *stream_user_data) {
   (void)stream_user_data;
   if (!conn || !pstream_id || conn->port == 59998) {
     return -1;
@@ -191,8 +206,9 @@ static int ngtcp2_conn_open_bidi_stream(ngtcp2_conn *conn, int64_t *pstream_id,
   return 0;
 }
 
-static int ngtcp2_conn_open_uni_stream(ngtcp2_conn *conn, int64_t *pstream_id,
-                                       void *stream_user_data) {
+CAH_MOCK_STUB_FN int ngtcp2_conn_open_uni_stream(ngtcp2_conn *conn,
+                                                 int64_t *pstream_id,
+                                                 void *stream_user_data) {
   (void)stream_user_data;
   if (!conn || !pstream_id || conn->port == 59996) {
     return -1;
@@ -202,10 +218,10 @@ static int ngtcp2_conn_open_uni_stream(ngtcp2_conn *conn, int64_t *pstream_id,
   return 0;
 }
 
-static int nghttp3_conn_client_new(nghttp3_conn **pconn,
-                                   const nghttp3_callbacks *callbacks,
-                                   const nghttp3_settings *settings,
-                                   const void *mem, void *user_data) {
+CAH_MOCK_STUB_FN int nghttp3_conn_client_new(nghttp3_conn **pconn,
+                                             const nghttp3_callbacks *callbacks,
+                                             const nghttp3_settings *settings,
+                                             const void *mem, void *user_data) {
   nghttp3_conn *c;
   (void)mem;
   if (!pconn || !callbacks || g_mock_nghttp3_conn_new_fail == 2) {
@@ -224,7 +240,7 @@ static int nghttp3_conn_client_new(nghttp3_conn **pconn,
   return 0;
 }
 
-static void nghttp3_conn_del(nghttp3_conn *conn) {
+CAH_MOCK_STUB_FN void nghttp3_conn_del(nghttp3_conn *conn) {
   size_t i;
   if (!conn) {
     return;
@@ -235,8 +251,8 @@ static void nghttp3_conn_del(nghttp3_conn *conn) {
   free(conn);
 }
 
-static int nghttp3_conn_bind_control_stream(nghttp3_conn *conn,
-                                            int64_t stream_id) {
+CAH_MOCK_STUB_FN int nghttp3_conn_bind_control_stream(nghttp3_conn *conn,
+                                                      int64_t stream_id) {
   (void)stream_id;
   if (!conn || g_mock_nghttp3_conn_new_fail == 3) {
     return -1;
@@ -244,9 +260,9 @@ static int nghttp3_conn_bind_control_stream(nghttp3_conn *conn,
   return 0;
 }
 
-static int nghttp3_conn_bind_qpack_streams(nghttp3_conn *conn,
-                                           int64_t qenc_stream_id,
-                                           int64_t qdec_stream_id) {
+CAH_MOCK_STUB_FN int nghttp3_conn_bind_qpack_streams(nghttp3_conn *conn,
+                                                     int64_t qenc_stream_id,
+                                                     int64_t qdec_stream_id) {
   (void)qenc_stream_id;
   (void)qdec_stream_id;
   if (!conn || g_mock_nghttp3_conn_new_fail == 4) {
@@ -255,10 +271,9 @@ static int nghttp3_conn_bind_qpack_streams(nghttp3_conn *conn,
   return 0;
 }
 
-static int nghttp3_conn_submit_request(nghttp3_conn *conn, int64_t stream_id,
-                                       const nghttp3_nv *nva, size_t nvlen,
-                                       const nghttp3_data_reader *dr,
-                                       void *stream_user_data) {
+CAH_MOCK_STUB_FN int nghttp3_conn_submit_request(
+    nghttp3_conn *conn, int64_t stream_id, const nghttp3_nv *nva, size_t nvlen,
+    const nghttp3_data_reader *dr, void *stream_user_data) {
   struct mock_nghttp3_stream *st;
   size_t i;
   if (!conn || g_mock_nghttp3_send_fail == 1 || conn->stream_count >= 32) {
@@ -335,9 +350,9 @@ static int nghttp3_conn_submit_request(nghttp3_conn *conn, int64_t stream_id,
   return 0;
 }
 
-static int mock_ngh3_emit_hdr(nghttp3_conn *conn,
-                              struct mock_nghttp3_stream *st, const char *k,
-                              const char *v) {
+CAH_MOCK_STUB_FN int mock_ngh3_emit_hdr(nghttp3_conn *conn,
+                                        struct mock_nghttp3_stream *st,
+                                        const char *k, const char *v) {
   nghttp3_rcbuf nk;
   nghttp3_rcbuf nv;
   if (!conn->cbs.recv_header) {
@@ -351,7 +366,8 @@ static int mock_ngh3_emit_hdr(nghttp3_conn *conn,
                                conn->user_data, st->stream_user_data);
 }
 
-static int mock_nghttp3_drive_loopback(nghttp3_conn *conn, ngtcp2_conn *qconn) {
+CAH_MOCK_STUB_FN int mock_nghttp3_drive_loopback(nghttp3_conn *conn,
+                                                 ngtcp2_conn *qconn) {
   size_t i;
   const char *default_body = "NGHTTP3-H3-OK";
   if (!conn || !qconn || g_mock_nghttp3_send_fail == 2 ||

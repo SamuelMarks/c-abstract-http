@@ -23,6 +23,19 @@ extern "C" {
 #include <c_abstract_http/http_types.h>
 /* clang-format on */
 
+#ifndef CAH_MOCK_STUB_FN
+#if defined(__GNUC__) || defined(__clang__)
+/** @brief Unused-safe static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __attribute__((unused))
+#elif defined(_MSC_VER) || defined(__WATCOMC__)
+/** @brief Inline static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __inline
+#else
+/** @brief Fallback static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static
+#endif
+#endif
+
 extern int g_mock_alloc_fail;
 extern int g_mock_picoquic_create_fail;
 extern int g_mock_picoquic_config_init_fail;
@@ -62,7 +75,7 @@ struct st_picoquic_cnx_t {
   int closed;
 };
 
-static picoquic_quic_t *
+CAH_MOCK_STUB_FN picoquic_quic_t *
 picoquic_create(uint32_t max_nb_connections, const char *cert_file_name,
                 const char *key_file_name, const char *cert_root_file_name,
                 const char *default_alpn, picoquic_stream_data_cb_fn default_cb,
@@ -92,9 +105,9 @@ picoquic_create(uint32_t max_nb_connections, const char *cert_file_name,
   return (picoquic_quic_t *)calloc(1, sizeof(picoquic_quic_t));
 }
 
-static void picoquic_free(picoquic_quic_t *quic) { free(quic); }
+CAH_MOCK_STUB_FN void picoquic_free(picoquic_quic_t *quic) { free(quic); }
 
-static picoquic_cnx_t *picoquic_create_client_cnx(
+CAH_MOCK_STUB_FN picoquic_cnx_t *picoquic_create_client_cnx(
     picoquic_quic_t *quic, struct sockaddr *addr, uint64_t start_time,
     uint32_t preferred_version, const char *sni, const char *alpn,
     picoquic_stream_data_cb_fn client_mode_callback, void *client_mode_ctx) {
@@ -122,21 +135,21 @@ static picoquic_cnx_t *picoquic_create_client_cnx(
   return cnx;
 }
 
-static int picoquic_start_client_cnx(picoquic_cnx_t *cnx) {
+CAH_MOCK_STUB_FN int picoquic_start_client_cnx(picoquic_cnx_t *cnx) {
   if (!cnx || cnx->port == 59998) {
     return -1;
   }
   return 0;
 }
 
-static void picoquic_delete_cnx(picoquic_cnx_t *cnx) {
+CAH_MOCK_STUB_FN void picoquic_delete_cnx(picoquic_cnx_t *cnx) {
   if (cnx) {
     free(cnx->tx_buf);
     free(cnx);
   }
 }
 
-static int picoquic_close(picoquic_cnx_t *cnx, uint64_t reason_code) {
+CAH_MOCK_STUB_FN int picoquic_close(picoquic_cnx_t *cnx, uint64_t reason_code) {
   (void)reason_code;
   if (cnx) {
     cnx->closed = 1;
@@ -144,9 +157,10 @@ static int picoquic_close(picoquic_cnx_t *cnx, uint64_t reason_code) {
   return 0;
 }
 
-static int picoquic_add_to_stream(picoquic_cnx_t *cnx, uint64_t stream_id,
-                                  const uint8_t *data, size_t length,
-                                  int set_fin) {
+CAH_MOCK_STUB_FN int picoquic_add_to_stream(picoquic_cnx_t *cnx,
+                                            uint64_t stream_id,
+                                            const uint8_t *data, size_t length,
+                                            int set_fin) {
   uint8_t *nbuf;
   (void)stream_id;
   if (!cnx || cnx->port == 59997) {
@@ -167,7 +181,8 @@ static int picoquic_add_to_stream(picoquic_cnx_t *cnx, uint64_t stream_id,
   return 0;
 }
 
-static void mock_pq_write_varint(uint8_t *dst, size_t *pos, size_t val) {
+CAH_MOCK_STUB_FN void mock_pq_write_varint(uint8_t *dst, size_t *pos,
+                                           size_t val) {
   if (val < 64) {
     dst[(*pos)++] = (uint8_t)val;
   } else if (val < 16384) {
@@ -181,8 +196,8 @@ static void mock_pq_write_varint(uint8_t *dst, size_t *pos, size_t val) {
   }
 }
 
-static void mock_pq_write_hdr(uint8_t *dst, size_t *pos, const char *k,
-                              const char *v) {
+CAH_MOCK_STUB_FN void mock_pq_write_hdr(uint8_t *dst, size_t *pos,
+                                        const char *k, const char *v) {
   size_t kl = strlen(k);
   size_t vl = strlen(v);
   dst[(*pos)++] = 0x20;
@@ -194,8 +209,8 @@ static void mock_pq_write_hdr(uint8_t *dst, size_t *pos, const char *k,
   *pos += vl;
 }
 
-static int mock_pq_read_varint(const uint8_t *src, size_t len, size_t *off,
-                               size_t *val) {
+CAH_MOCK_STUB_FN int mock_pq_read_varint(const uint8_t *src, size_t len,
+                                         size_t *off, size_t *val) {
   uint8_t fb;
   if (*off >= len) {
     return -1;
@@ -226,7 +241,7 @@ static int mock_pq_read_varint(const uint8_t *src, size_t len, size_t *off,
   return -1;
 }
 
-static void picoquic_MockDriveLoopback(picoquic_cnx_t *cnx) {
+CAH_MOCK_STUB_FN void picoquic_MockDriveLoopback(picoquic_cnx_t *cnx) {
   char method[16];
   char path[128];
   char ua[128];

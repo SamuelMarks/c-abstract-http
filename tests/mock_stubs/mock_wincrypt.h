@@ -16,6 +16,19 @@ extern "C" {
 #include <string.h>
 /* clang-format on */
 
+#ifndef CAH_MOCK_STUB_FN
+#if defined(__GNUC__) || defined(__clang__)
+/** @brief Unused-safe static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __attribute__((unused))
+#elif defined(_MSC_VER) || defined(__WATCOMC__)
+/** @brief Inline static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __inline
+#else
+/** @brief Fallback static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static
+#endif
+#endif
+
 /** @brief Default mock server DER X.509v3 certificate (`SPKI = 30 03 61 62 63`)
  */
 static const unsigned char k_cah_mock_server_cert_der[] = {
@@ -24,17 +37,17 @@ static const unsigned char k_cah_mock_server_cert_der[] = {
     0x30, 0x03, 0x61, 0x62, 0x63, 0x30, 0x00, 0x03, 0x01, 0x00};
 
 /** @brief Fault-injection state for CryptoAPI mock operations */
-static int s_mock_wincrypt_open_store_fail = 0;
+extern int s_mock_wincrypt_open_store_fail;
 /** @brief Fault-injection flag for CertAddEncodedCertificateToStore */
-static int s_mock_wincrypt_add_cert_fail = 0;
+extern int s_mock_wincrypt_add_cert_fail;
 /** @brief Fault-injection flag for CertCreateCertificateContext */
-static int s_mock_wincrypt_create_cert_fail = 0;
+extern int s_mock_wincrypt_create_cert_fail;
 /** @brief Fault-injection mode for CertGetCertificateChain (0=ok, 1=fail,
  * 2=bad_trust, 3=empty_chain) */
-static int s_mock_wincrypt_chain_mode = 0;
+extern int s_mock_wincrypt_chain_mode;
 /** @brief Fault-injection mode for server cert query (0=ok, 1=fail,
  * 2=malformed_der) */
-static int s_mock_wincrypt_query_cert_mode = 0;
+extern int s_mock_wincrypt_query_cert_mode;
 
 /** @brief In-memory mock certificate store container */
 struct CahMockCertStore {
@@ -42,9 +55,9 @@ struct CahMockCertStore {
   size_t count;               /**< Number of stored certificates */
 };
 
-static void *CertOpenStore(const char *lpszStoreProvider, DWORD dwEncodingType,
-                           size_t hCryptProv, DWORD dwFlags,
-                           const void *pvPara) {
+CAH_MOCK_STUB_FN void *CertOpenStore(const char *lpszStoreProvider,
+                                     DWORD dwEncodingType, size_t hCryptProv,
+                                     DWORD dwFlags, const void *pvPara) {
   struct CahMockCertStore *st;
   if (lpszStoreProvider || dwEncodingType || hCryptProv || dwFlags || pvPara) {
   }
@@ -55,7 +68,7 @@ static void *CertOpenStore(const char *lpszStoreProvider, DWORD dwEncodingType,
   return st;
 }
 
-static CAH_CERT_CONTEXT *
+CAH_MOCK_STUB_FN CAH_CERT_CONTEXT *
 CertCreateCertificateContext(DWORD dwCertEncodingType,
                              const unsigned char *pbCertEncoded,
                              DWORD cbCertEncoded) {
@@ -81,7 +94,8 @@ CertCreateCertificateContext(DWORD dwCertEncodingType,
   return ctx;
 }
 
-static BOOL CertFreeCertificateContext(CAH_CERT_CONTEXT *pCertContext) {
+CAH_MOCK_STUB_FN BOOL
+CertFreeCertificateContext(CAH_CERT_CONTEXT *pCertContext) {
   if (pCertContext) {
     free(pCertContext->pbCertEncoded);
     free(pCertContext);
@@ -89,7 +103,7 @@ static BOOL CertFreeCertificateContext(CAH_CERT_CONTEXT *pCertContext) {
   return 1;
 }
 
-static BOOL CertCloseStore(void *hCertStore, DWORD dwFlags) {
+CAH_MOCK_STUB_FN BOOL CertCloseStore(void *hCertStore, DWORD dwFlags) {
   struct CahMockCertStore *st = (struct CahMockCertStore *)hCertStore;
   size_t i;
   if (dwFlags) {
@@ -103,12 +117,10 @@ static BOOL CertCloseStore(void *hCertStore, DWORD dwFlags) {
   return 1;
 }
 
-static BOOL CertAddEncodedCertificateToStore(void *hCertStore,
-                                             DWORD dwCertEncodingType,
-                                             const unsigned char *pbCertEncoded,
-                                             DWORD cbCertEncoded,
-                                             DWORD dwAddDisposition,
-                                             CAH_CERT_CONTEXT **ppCertContext) {
+CAH_MOCK_STUB_FN BOOL CertAddEncodedCertificateToStore(
+    void *hCertStore, DWORD dwCertEncodingType,
+    const unsigned char *pbCertEncoded, DWORD cbCertEncoded,
+    DWORD dwAddDisposition, CAH_CERT_CONTEXT **ppCertContext) {
   struct CahMockCertStore *st = (struct CahMockCertStore *)hCertStore;
   CAH_CERT_CONTEXT *c;
   if (dwAddDisposition) {
@@ -129,7 +141,7 @@ static BOOL CertAddEncodedCertificateToStore(void *hCertStore,
   return 1;
 }
 
-static CAH_CERT_CONTEXT *
+CAH_MOCK_STUB_FN CAH_CERT_CONTEXT *
 CertEnumCertificatesInStore(void *hCertStore,
                             CAH_CERT_CONTEXT *pPrevCertContext) {
   struct CahMockCertStore *st = (struct CahMockCertStore *)hCertStore;
@@ -161,8 +173,9 @@ CertEnumCertificatesInStore(void *hCertStore,
                                       st->certs[idx]->cbCertEncoded);
 }
 
-static void *PFXImportCertStore(const CAH_CRYPTOAPI_BLOB *pPFX,
-                                const wchar_t *szPassword, DWORD dwFlags) {
+CAH_MOCK_STUB_FN void *PFXImportCertStore(const CAH_CRYPTOAPI_BLOB *pPFX,
+                                          const wchar_t *szPassword,
+                                          DWORD dwFlags) {
   void *st;
   if (szPassword || dwFlags) {
   }
@@ -189,12 +202,10 @@ static void *PFXImportCertStore(const CAH_CRYPTOAPI_BLOB *pPFX,
   return st;
 }
 
-static BOOL CertGetCertificateChain(void *hChainEngine,
-                                    CAH_CERT_CONTEXT *pCertContext, void *pTime,
-                                    void *hAdditionalStore,
-                                    const CAH_CERT_CHAIN_PARA *pChainPara,
-                                    DWORD dwFlags, void *pvReserved,
-                                    CAH_CERT_CHAIN_CONTEXT **ppChainContext) {
+CAH_MOCK_STUB_FN BOOL CertGetCertificateChain(
+    void *hChainEngine, CAH_CERT_CONTEXT *pCertContext, void *pTime,
+    void *hAdditionalStore, const CAH_CERT_CHAIN_PARA *pChainPara,
+    DWORD dwFlags, void *pvReserved, CAH_CERT_CHAIN_CONTEXT **ppChainContext) {
   CAH_CERT_CHAIN_CONTEXT *cc;
   CAH_CERT_SIMPLE_CHAIN *sc;
   CAH_CERT_CHAIN_ELEMENT *el;
@@ -251,7 +262,7 @@ static BOOL CertGetCertificateChain(void *hChainEngine,
   return 1;
 }
 
-static void CertFreeCertificateChain(CAH_CERT_CHAIN_CONTEXT *cc) {
+CAH_MOCK_STUB_FN void CertFreeCertificateChain(CAH_CERT_CHAIN_CONTEXT *cc) {
   if (cc) {
     DWORD i;
     for (i = 0; i < cc->cChain; ++i) {

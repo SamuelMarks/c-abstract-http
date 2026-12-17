@@ -25,6 +25,19 @@ extern "C" {
 #include <c89stringutils_string_extras.h>
 /* clang-format on */
 
+#ifndef CAH_MOCK_STUB_FN
+#if defined(__GNUC__) || defined(__clang__)
+/** @brief Unused-safe static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __attribute__((unused))
+#elif defined(_MSC_VER) || defined(__WATCOMC__)
+/** @brief Inline static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __inline
+#else
+/** @brief Fallback static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static
+#endif
+#endif
+
 extern int g_mock_alloc_fail;
 extern int g_mock_lsquic_global_init_fail;
 extern int g_mock_lsquic_context_init_fail;
@@ -109,7 +122,7 @@ struct lsquic_conn {
   lsquic_stream_t *streams;
 };
 
-static int lsquic_global_init(int flags) {
+CAH_MOCK_STUB_FN int lsquic_global_init(int flags) {
   (void)flags;
   if (g_mock_lsquic_global_init_fail) {
     return -1;
@@ -117,10 +130,10 @@ static int lsquic_global_init(int flags) {
   return 0;
 }
 
-static void lsquic_global_cleanup(void) {}
+CAH_MOCK_STUB_FN void lsquic_global_cleanup(void) {}
 
-static void lsquic_engine_init_settings(struct lsquic_engine_settings *s,
-                                        unsigned flags) {
+CAH_MOCK_STUB_FN void
+lsquic_engine_init_settings(struct lsquic_engine_settings *s, unsigned flags) {
   (void)flags;
   if (s) {
     memset(s, 0, sizeof(*s));
@@ -129,8 +142,8 @@ static void lsquic_engine_init_settings(struct lsquic_engine_settings *s,
   }
 }
 
-static lsquic_engine_t *lsquic_engine_new(unsigned flags,
-                                          const struct lsquic_engine_api *api) {
+CAH_MOCK_STUB_FN lsquic_engine_t *
+lsquic_engine_new(unsigned flags, const struct lsquic_engine_api *api) {
   lsquic_engine_t *eng;
   (void)flags;
   if (g_mock_lsquic_engine_new_fail || !api) {
@@ -148,9 +161,9 @@ static lsquic_engine_t *lsquic_engine_new(unsigned flags,
   return eng;
 }
 
-static void lsquic_engine_destroy(lsquic_engine_t *eng) { free(eng); }
+CAH_MOCK_STUB_FN void lsquic_engine_destroy(lsquic_engine_t *eng) { free(eng); }
 
-static lsquic_conn_t *lsquic_engine_connect(
+CAH_MOCK_STUB_FN lsquic_conn_t *lsquic_engine_connect(
     lsquic_engine_t *eng, int version, const struct sockaddr *local_sa,
     const struct sockaddr *peer_sa, void *peer_ctx, lsquic_conn_ctx_t *conn_ctx,
     const char *sni, unsigned short base_plpmtu, const unsigned char *sess_res,
@@ -195,7 +208,7 @@ static lsquic_conn_t *lsquic_engine_connect(
   return c;
 }
 
-static void lsquic_conn_make_stream(lsquic_conn_t *c) {
+CAH_MOCK_STUB_FN void lsquic_conn_make_stream(lsquic_conn_t *c) {
   if (c && !c->closed) {
     c->pending_streams++;
     if (c->port == 59996) {
@@ -204,7 +217,7 @@ static void lsquic_conn_make_stream(lsquic_conn_t *c) {
   }
 }
 
-static int lsquic_stream_wantwrite(lsquic_stream_t *s, int is_want) {
+CAH_MOCK_STUB_FN int lsquic_stream_wantwrite(lsquic_stream_t *s, int is_want) {
   int prev = 0;
   if (s) {
     prev = s->want_write;
@@ -216,7 +229,7 @@ static int lsquic_stream_wantwrite(lsquic_stream_t *s, int is_want) {
   return prev;
 }
 
-static int lsquic_stream_wantread(lsquic_stream_t *s, int is_want) {
+CAH_MOCK_STUB_FN int lsquic_stream_wantread(lsquic_stream_t *s, int is_want) {
   int prev = 0;
   if (s) {
     prev = s->want_read;
@@ -228,8 +241,8 @@ static int lsquic_stream_wantread(lsquic_stream_t *s, int is_want) {
   return prev;
 }
 
-static long lsquic_stream_write(lsquic_stream_t *s, const void *buf,
-                                size_t len) {
+CAH_MOCK_STUB_FN long lsquic_stream_write(lsquic_stream_t *s, const void *buf,
+                                          size_t len) {
   uint8_t *nb;
   if (!s || (s->conn && s->conn->port == 59997)) {
     return -1;
@@ -247,7 +260,7 @@ static long lsquic_stream_write(lsquic_stream_t *s, const void *buf,
   return (long)len;
 }
 
-static int lsquic_stream_shutdown(lsquic_stream_t *s, int how) {
+CAH_MOCK_STUB_FN int lsquic_stream_shutdown(lsquic_stream_t *s, int how) {
   (void)how;
   if (!s || (s->conn && s->conn->port == 59998)) {
     return -1;
@@ -256,7 +269,8 @@ static int lsquic_stream_shutdown(lsquic_stream_t *s, int how) {
   return 0;
 }
 
-static long lsquic_stream_read(lsquic_stream_t *s, void *buf, size_t len) {
+CAH_MOCK_STUB_FN long lsquic_stream_read(lsquic_stream_t *s, void *buf,
+                                         size_t len) {
   size_t avail;
   size_t take;
   if (!s || g_mock_lsquic_read_fail) {
@@ -272,7 +286,7 @@ static long lsquic_stream_read(lsquic_stream_t *s, void *buf, size_t len) {
   return (long)take;
 }
 
-static int lsquic_stream_close(lsquic_stream_t *s) {
+CAH_MOCK_STUB_FN int lsquic_stream_close(lsquic_stream_t *s) {
   if (!s) {
     return -1;
   }
@@ -289,7 +303,7 @@ static int lsquic_stream_close(lsquic_stream_t *s) {
   return 0;
 }
 
-static void lsquic_conn_close(lsquic_conn_t *c) {
+CAH_MOCK_STUB_FN void lsquic_conn_close(lsquic_conn_t *c) {
   lsquic_stream_t *st;
   lsquic_stream_t *nxt;
   if (!c) {
@@ -317,7 +331,8 @@ static void lsquic_conn_close(lsquic_conn_t *c) {
   free(c);
 }
 
-static void mock_lsq_write_varint(uint8_t *dst, size_t *pos, size_t val) {
+CAH_MOCK_STUB_FN void mock_lsq_write_varint(uint8_t *dst, size_t *pos,
+                                            size_t val) {
   if (val < 64) {
     dst[(*pos)++] = (uint8_t)val;
   } else if (val < 16384) {
@@ -331,8 +346,8 @@ static void mock_lsq_write_varint(uint8_t *dst, size_t *pos, size_t val) {
   }
 }
 
-static void mock_lsq_write_hdr(uint8_t *dst, size_t *pos, const char *k,
-                               const char *v) {
+CAH_MOCK_STUB_FN void mock_lsq_write_hdr(uint8_t *dst, size_t *pos,
+                                         const char *k, const char *v) {
   size_t kl = strlen(k);
   size_t vl = strlen(v);
   dst[(*pos)++] = 0x20U;
@@ -344,8 +359,8 @@ static void mock_lsq_write_hdr(uint8_t *dst, size_t *pos, const char *k,
   *pos += vl;
 }
 
-static int mock_lsq_read_varint(const uint8_t *src, size_t len, size_t *off,
-                                size_t *val) {
+CAH_MOCK_STUB_FN int mock_lsq_read_varint(const uint8_t *src, size_t len,
+                                          size_t *off, size_t *val) {
   uint8_t fb;
   if (*off >= len) {
     return -1;
@@ -376,7 +391,7 @@ static int mock_lsq_read_varint(const uint8_t *src, size_t len, size_t *off,
   return -1;
 }
 
-static void mock_lsq_build_response(lsquic_stream_t *s) {
+CAH_MOCK_STUB_FN void mock_lsq_build_response(lsquic_stream_t *s) {
   char method[16];
   char path[128];
   char ua[128];
@@ -622,7 +637,8 @@ static void mock_lsq_build_response(lsquic_stream_t *s) {
   }
 }
 
-static int lsquic_engine_earliest_adv_tick(lsquic_engine_t *eng, int *diff) {
+CAH_MOCK_STUB_FN int lsquic_engine_earliest_adv_tick(lsquic_engine_t *eng,
+                                                     int *diff) {
   if (!eng || !eng->active_conn) {
     return 0;
   }
@@ -632,7 +648,7 @@ static int lsquic_engine_earliest_adv_tick(lsquic_engine_t *eng, int *diff) {
   return 1;
 }
 
-static void lsquic_engine_process_conns(lsquic_engine_t *eng) {
+CAH_MOCK_STUB_FN void lsquic_engine_process_conns(lsquic_engine_t *eng) {
   lsquic_conn_t *c;
   lsquic_stream_t *st;
   if (!eng || !eng->active_conn || !eng->stream_if) {

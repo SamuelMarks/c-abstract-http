@@ -24,6 +24,19 @@ typedef ssize_t xqc_ssize_t;
 #include <c_abstract_http/http_types.h>
 /* clang-format on */
 
+#ifndef CAH_MOCK_STUB_FN
+#if defined(__GNUC__) || defined(__clang__)
+/** @brief Unused-safe static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __attribute__((unused))
+#elif defined(_MSC_VER) || defined(__WATCOMC__)
+/** @brief Inline static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static __inline
+#else
+/** @brief Fallback static helper qualifier for header-only mock stubs */
+#define CAH_MOCK_STUB_FN static
+#endif
+#endif
+
 extern int g_mock_alloc_fail;
 extern int g_mock_xquic_config_init_fail;
 extern int g_mock_xquic_engine_present;
@@ -60,16 +73,16 @@ typedef struct xqc_stream_s {
   int rx_built;
 } xqc_stream_t;
 
-static xqc_engine_t *xqc_engine_create_client(int fail_flag) {
+CAH_MOCK_STUB_FN xqc_engine_t *xqc_engine_create_client(int fail_flag) {
   if (fail_flag) {
     return NULL;
   }
   return (xqc_engine_t *)calloc(1, sizeof(xqc_engine_t));
 }
 
-static void xqc_engine_destroy(xqc_engine_t *engine) { free(engine); }
+CAH_MOCK_STUB_FN void xqc_engine_destroy(xqc_engine_t *engine) { free(engine); }
 
-static xqc_connection_t *
+CAH_MOCK_STUB_FN xqc_connection_t *
 xqc_connect(xqc_engine_t *engine, const xqc_conn_settings_t *conn_settings,
             const unsigned char *token, unsigned int token_len,
             const char *server_host, int no_crypto_flag,
@@ -105,7 +118,8 @@ xqc_connect(xqc_engine_t *engine, const xqc_conn_settings_t *conn_settings,
   return conn;
 }
 
-static int xqc_conn_close(xqc_engine_t *engine, xqc_connection_t *conn) {
+CAH_MOCK_STUB_FN int xqc_conn_close(xqc_engine_t *engine,
+                                    xqc_connection_t *conn) {
   (void)engine;
   if (conn) {
     free(conn);
@@ -113,9 +127,9 @@ static int xqc_conn_close(xqc_engine_t *engine, xqc_connection_t *conn) {
   return 0;
 }
 
-static xqc_stream_t *xqc_stream_create(xqc_engine_t *engine,
-                                       xqc_connection_t *conn,
-                                       void *user_data) {
+CAH_MOCK_STUB_FN xqc_stream_t *xqc_stream_create(xqc_engine_t *engine,
+                                                 xqc_connection_t *conn,
+                                                 void *user_data) {
   xqc_stream_t *st;
   (void)engine;
   (void)user_data;
@@ -130,16 +144,17 @@ static xqc_stream_t *xqc_stream_create(xqc_engine_t *engine,
   return st;
 }
 
-static void xqc_stream_close(xqc_stream_t *stream) {
+CAH_MOCK_STUB_FN void xqc_stream_close(xqc_stream_t *stream) {
   if (stream) {
     free(stream->tx_buf);
     free(stream);
   }
 }
 
-static xqc_ssize_t xqc_stream_send(xqc_stream_t *stream,
-                                   unsigned char *send_data,
-                                   size_t send_data_size, uint8_t fin) {
+CAH_MOCK_STUB_FN xqc_ssize_t xqc_stream_send(xqc_stream_t *stream,
+                                             unsigned char *send_data,
+                                             size_t send_data_size,
+                                             uint8_t fin) {
   uint8_t *nbuf;
   if (!stream || (stream->conn && stream->conn->port == 59997)) {
     return -1;
@@ -159,7 +174,8 @@ static xqc_ssize_t xqc_stream_send(xqc_stream_t *stream,
   return (xqc_ssize_t)send_data_size;
 }
 
-static void mock_xqc_write_varint(uint8_t *dst, size_t *pos, size_t val) {
+CAH_MOCK_STUB_FN void mock_xqc_write_varint(uint8_t *dst, size_t *pos,
+                                            size_t val) {
   if (val < 64) {
     dst[(*pos)++] = (uint8_t)val;
   } else if (val < 16384) {
@@ -173,8 +189,8 @@ static void mock_xqc_write_varint(uint8_t *dst, size_t *pos, size_t val) {
   }
 }
 
-static void mock_xqc_write_hdr(uint8_t *dst, size_t *pos, const char *k,
-                               const char *v) {
+CAH_MOCK_STUB_FN void mock_xqc_write_hdr(uint8_t *dst, size_t *pos,
+                                         const char *k, const char *v) {
   size_t kl = strlen(k);
   size_t vl = strlen(v);
   dst[(*pos)++] = 0x20;
@@ -186,8 +202,8 @@ static void mock_xqc_write_hdr(uint8_t *dst, size_t *pos, const char *k,
   *pos += vl;
 }
 
-static int mock_xqc_read_varint(const uint8_t *src, size_t len, size_t *off,
-                                size_t *val) {
+CAH_MOCK_STUB_FN int mock_xqc_read_varint(const uint8_t *src, size_t len,
+                                          size_t *off, size_t *val) {
   uint8_t fb;
   if (*off >= len) {
     return -1;
@@ -218,7 +234,7 @@ static int mock_xqc_read_varint(const uint8_t *src, size_t len, size_t *off,
   return -1;
 }
 
-static void mock_xqc_build_response(xqc_stream_t *stream) {
+CAH_MOCK_STUB_FN void mock_xqc_build_response(xqc_stream_t *stream) {
   char method[16];
   char path[128];
   char ua[128];
@@ -450,9 +466,10 @@ static void mock_xqc_build_response(xqc_stream_t *stream) {
   stream->rx_built = 1;
 }
 
-static xqc_ssize_t xqc_stream_recv(xqc_stream_t *stream,
-                                   unsigned char *recv_buf,
-                                   size_t recv_buf_size, uint8_t *fin) {
+CAH_MOCK_STUB_FN xqc_ssize_t xqc_stream_recv(xqc_stream_t *stream,
+                                             unsigned char *recv_buf,
+                                             size_t recv_buf_size,
+                                             uint8_t *fin) {
   size_t avail;
   size_t to_copy;
   if (!stream || (stream->conn && stream->conn->port == 59996)) {

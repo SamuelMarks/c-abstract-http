@@ -829,3 +829,12 @@ void (*__imp_c_abstract_http_mock_recv)(void) =
 
 struct curl_slist;
 struct curl_slist *g_mock_curl_cookies = 0;
+
+int s_mock_wincrypt_open_store_fail = 0;
+int s_mock_wincrypt_add_cert_fail = 0;
+int s_mock_wincrypt_create_cert_fail = 0;
+int s_mock_wincrypt_chain_mode = 0;
+int s_mock_wincrypt_query_cert_mode = 0;
+const unsigned char *s_mock_uv_socks_reply = 0;
+size_t s_mock_uv_socks_reply_len = 0;
+int s_mock_uv_socks_eof = 0;
