@@ -9,7 +9,7 @@
 /* clang-format off */
 #include <stdio.h>
 #include <stdlib.h>
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(_MSC_VER)
 #include <unistd.h>
 #endif
 

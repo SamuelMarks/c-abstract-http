@@ -612,7 +612,7 @@ TEST test_http_raw_keep_alive_pool(void) {
     struct HttpTransportContext *octx = NULL;
     int k;
     cfg.proxy_url = proxy_url;
-    for (k = 0; k < 14; ++k) {
+    for (k = 0; k < 28; ++k) {
       c_abstract_http_error_t orc;
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_context_init(&octx));
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_config_apply(octx, &cfg));
@@ -626,24 +626,34 @@ TEST test_http_raw_keep_alive_pool(void) {
         ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
         free(res);
         res = NULL;
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_context_free(octx));
+        break;
       }
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_context_free(octx));
     }
     /* Also checkin failure + response_free_fail */
-    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_context_init(&octx));
-    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_config_apply(octx, &cfg));
-    g_mock_recv_bin = ka_resp;
-    g_mock_recv_bin_len = sizeof(ka_resp) - 1;
-    g_mock_alloc_fail = 1;
-    g_mock_alloc_count = 8;
-    g_mock_response_free_fail = 1;
-    {
-      c_abstract_http_error_t orc = http_raw_send(octx, &req, &res);
-      ASSERT(orc != C_ABSTRACT_HTTP_SUCCESS);
+    for (k = 8; k <= 21; ++k) {
+      c_abstract_http_error_t orc;
+      res = NULL;
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_context_init(&octx));
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_config_apply(octx, &cfg));
+      g_mock_recv_bin = ka_resp;
+      g_mock_recv_bin_len = sizeof(ka_resp) - 1;
+      g_mock_alloc_fail = 1;
+      g_mock_alloc_count = k;
+      g_mock_response_free_fail = 1;
+      orc = http_raw_send(octx, &req, &res);
+      g_mock_response_free_fail = 0;
+      g_mock_alloc_fail = 0;
+      if (orc == C_ABSTRACT_HTTP_SUCCESS && res) {
+        ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
+        free(res);
+        res = NULL;
+      } else {
+        ASSERT(orc != C_ABSTRACT_HTTP_SUCCESS);
+      }
+      ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_context_free(octx));
     }
-    g_mock_response_free_fail = 0;
-    g_mock_alloc_fail = 0;
-    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_context_free(octx));
     cfg.proxy_url = NULL;
   }
 

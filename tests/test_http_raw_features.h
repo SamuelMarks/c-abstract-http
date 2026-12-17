@@ -187,14 +187,19 @@ TEST test_http_raw_features_and_coverage(void) {
   /* Transfer-Encoding: chunked decoding + on_chunk + error cases */
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_init(&req));
   req.url = url;
-  g_mock_recv_data = "HTTP/1.1 200 OK\r\n"
-                     "transfer-encoding: \t chunked\r\n\r\n"
-                     "5;ext=1\r\nHello\r\n"
-                     "7\r\n, World\r\n"
-                     "A\r\n-012345678\r\n"
-                     "a\r\n9abcdefghi\r\n"
-                     "0\r\nX-Trail: 1\r\n\r\n";
-  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_send(ctx, &req, &res));
+  {
+    c_abstract_http_error_t mrc;
+    g_mock_recv_data = "HTTP/1.1 200 OK\r\n"
+                       "transfer-encoding: \t chunked\r\n\r\n"
+                       "5;ext=1\r\nHello\r\n"
+                       "7\r\n, World\r\n"
+                       "A\r\n-012345678\r\n"
+                       "a\r\n9abcdefghi\r\n"
+                       "0\r\nX-Trail: 1\r\n\r\n";
+    mrc = http_raw_send(ctx, &req, &res);
+    g_mock_recv_data = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, mrc);
+  }
   ASSERT_EQ(200, res->status_code);
   ASSERT_STR_EQ("Hello, World-0123456789abcdefghi", res->body);
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
@@ -205,18 +210,28 @@ TEST test_http_raw_features_and_coverage(void) {
   chunk_total = 0;
   req.on_chunk = raw_chunk_cb_success;
   req.on_chunk_user_data = &chunk_total;
-  g_mock_recv_data = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
-                     "5\r\nHello\r\n0\r\n\r\n";
-  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_send(ctx, &req, &res));
+  {
+    c_abstract_http_error_t mrc;
+    g_mock_recv_data = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                       "5\r\nHello\r\n0\r\n\r\n";
+    mrc = http_raw_send(ctx, &req, &res);
+    g_mock_recv_data = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, mrc);
+  }
   ASSERT_EQ(5U, chunk_total);
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
   free(res);
   res = NULL;
 
   req.on_chunk = raw_chunk_cb_fail;
-  g_mock_recv_data = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
-                     "5\r\nHello\r\n0\r\n\r\n";
-  ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_raw_send(ctx, &req, &res));
+  {
+    c_abstract_http_error_t mrc;
+    g_mock_recv_data = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                       "5\r\nHello\r\n0\r\n\r\n";
+    mrc = http_raw_send(ctx, &req, &res);
+    g_mock_recv_data = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, mrc);
+  }
   req.on_chunk = NULL;
 
   /* Malformed chunked responses (deterministic EOF via canned_resp) */
@@ -338,9 +353,13 @@ TEST test_http_raw_features_and_coverage(void) {
     res = NULL;
 
     /* Proxy CONNECT 403 refusal */
-    g_mock_recv_data = "HTTP/1.1 403 Forbidden\r\n\r\n";
-    ASSERT_EQ(C_ABSTRACT_HTTP_ERR_ACCES, http_raw_send(ctx, &req, &res));
-    g_mock_recv_data = NULL;
+    {
+      c_abstract_http_error_t mrc;
+      g_mock_recv_data = "HTTP/1.1 403 Forbidden\r\n\r\n";
+      mrc = http_raw_send(ctx, &req, &res);
+      g_mock_recv_data = NULL;
+      ASSERT_EQ(C_ABSTRACT_HTTP_ERR_ACCES, mrc);
+    }
     tcfg.canned_resp = NULL;
 
     req.url = NULL;
@@ -424,13 +443,17 @@ TEST test_http_raw_features_and_coverage(void) {
   ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_raw_send(ctx, &req, &res));
   g_mock_response_free_fail = 0;
   g_mock_select_fail = 0;
-  g_mock_recv_data = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n";
-  ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_raw_send(ctx, &req, &res));
+  {
+    c_abstract_http_error_t mrc;
+    g_mock_recv_data = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n";
+    mrc = http_raw_send(ctx, &req, &res);
+    g_mock_recv_data = NULL;
+    ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, mrc);
+  }
   ASSERT_EQ(302, res->status_code);
   ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_response_free(res));
   free(res);
   res = NULL;
-  g_mock_recv_data = NULL;
   req.url = NULL;
   req.body = NULL;
   req.body_len = 0;
@@ -631,11 +654,13 @@ TEST test_http_raw_features_and_coverage(void) {
       g_mock_recv_fail = 0;
       {
         char big_tun[1100];
+        c_abstract_http_error_t mrc;
         memset(big_tun, 'Z', sizeof(big_tun) - 1);
         big_tun[sizeof(big_tun) - 1] = '\0';
         g_mock_recv_data = big_tun;
-        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, http_raw_send(ctx, &req, &res));
+        mrc = http_raw_send(ctx, &req, &res);
         g_mock_recv_data = NULL;
+        ASSERT_EQ(C_ABSTRACT_HTTP_ERR_IO, mrc);
       }
       req.url = NULL;
       ASSERT_EQ(C_ABSTRACT_HTTP_SUCCESS, http_request_free(&req));

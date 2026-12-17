@@ -563,7 +563,8 @@ int c_abstract_http_mock_select(int nfds, fd_set *readfds, fd_set *writefds,
       return 0;
     }
   }
-  if (g_mock_recv_bin && !g_mock_server_reading && readfds && !writefds) {
+  if ((g_mock_recv_bin || g_mock_recv_data) && !g_mock_server_reading &&
+      readfds && !writefds) {
     return 1;
   }
   return select(nfds, readfds, writefds, errorfds, timeout);

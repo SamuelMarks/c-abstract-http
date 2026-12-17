@@ -29,6 +29,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#undef recv
+#undef select
 #include "../mock_alloc.h"
 
 #define getsockname c_abstract_http_mock_getsockname
@@ -58,6 +60,7 @@ int g_mock_server_cond_wait_fail = 0;
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #if !defined(_MSC_VER)
 #include <unistd.h>
@@ -65,9 +68,7 @@ int g_mock_server_cond_wait_fail = 0;
 #endif
 
 #undef recv
-#if !defined(_WIN32)
-extern ssize_t recv(int, void *, size_t, int);
-#endif
+#undef select
 /* clang-format on */
 
 #if defined(_WIN32)
@@ -194,6 +195,134 @@ struct MockServer_ {
 
 /* --- Thread Routine --- */
 
+static void mock_server_fd_set(socket_t fd, fd_set *set) {
+#if defined(_WIN32)
+  u_int i;
+  for (i = 0; i < set->fd_count; ++i) {
+    if (set->fd_array[i] == fd) {
+      return;
+    }
+  }
+  if (set->fd_count < FD_SETSIZE) {
+    set->fd_array[set->fd_count++] = fd;
+  }
+#else
+  if (fd >= 0 && fd < (int)FD_SETSIZE) {
+    FD_SET((size_t)fd, set);
+  }
+#endif
+}
+
+static int math_mock_server_wait_readable(socket_t fd, long timeout_ms) {
+  fd_set rfds;
+  struct timeval tv;
+  FD_ZERO(&rfds);
+  mock_server_fd_set(fd, &rfds);
+  tv.tv_sec = timeout_ms / 1000L;
+  tv.tv_usec = (int)((timeout_ms % 1000L) * 1000L);
+#if defined(_WIN32)
+  return select(0, &rfds, NULL, NULL, &tv);
+#else
+  if (fd < 0 || fd >= (int)FD_SETSIZE) {
+    return 1;
+  }
+  return select(fd + 1, &rfds, NULL, NULL, &tv);
+#endif
+}
+
+static int math_mock_server_ci_prefix(const char *s, size_t max_n,
+                                      const char *lit) {
+  size_t i;
+  for (i = 0; lit[i] != '\0'; ++i) {
+    unsigned char a;
+    unsigned char b;
+    if (i >= max_n) {
+      return 0;
+    }
+    a = (unsigned char)s[i];
+    b = (unsigned char)lit[i];
+    if (a >= 'A' && a <= 'Z') {
+      a = (unsigned char)(a + ('a' - 'A'));
+    }
+    if (b >= 'A' && b <= 'Z') {
+      b = (unsigned char)(b + ('a' - 'A'));
+    }
+    if (a != b) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int math_mock_server_req_complete(const char *buf, size_t len) {
+  const char *hdr_end;
+  const char *line;
+  size_t i;
+  size_t hdr_len;
+  size_t body_got;
+  long content_len = -1L;
+  int is_chunked = 0;
+  int has_method_sp = 0;
+
+  if (len == 0 || buf[0] < 'A' || buf[0] > 'Z') {
+    return 1;
+  }
+  for (i = 1; i < len && i < 16U; ++i) {
+    if (buf[i] == ' ') {
+      has_method_sp = 1;
+      break;
+    }
+    if (buf[i] < 'A' || buf[i] > 'Z') {
+      return 1;
+    }
+  }
+  if (!has_method_sp) {
+    return len >= 16U ? 1 : 0;
+  }
+
+  hdr_end = strstr(buf, "\r\n\r\n");
+  if (!hdr_end) {
+    return 0;
+  }
+  hdr_len = (size_t)(hdr_end - buf) + 4U;
+  body_got = len - hdr_len;
+
+  line = strstr(buf, "\r\n");
+  while (line && line < hdr_end) {
+    const char *ls = line + 2;
+    const char *le = strstr(ls, "\r\n");
+    size_t llen;
+    if (!le || le > hdr_end) {
+      le = hdr_end;
+    }
+    llen = (size_t)(le - ls);
+    if (math_mock_server_ci_prefix(ls, llen, "content-length:")) {
+      const char *v = ls + 15;
+      while (v < le && (*v == ' ' || *v == '\t')) {
+        ++v;
+      }
+      content_len = atol(v);
+    } else if (math_mock_server_ci_prefix(ls, llen, "transfer-encoding:")) {
+      const char *v = ls + 18;
+      for (; v + 7 <= le; ++v) {
+        if (math_mock_server_ci_prefix(v, (size_t)(le - v), "chunked")) {
+          is_chunked = 1;
+          break;
+        }
+      }
+    }
+    line = le;
+  }
+
+  if (is_chunked) {
+    return strstr(buf + hdr_len, "0\r\n\r\n") != NULL ? 1 : 0;
+  }
+  if (content_len > 0L) {
+    return body_got >= (size_t)content_len ? 1 : 0;
+  }
+  return 1;
+}
+
 static THREAD_FUNC_RETURN math_server_thread_func(THREAD_FUNC_ARG arg) {
   struct MockServer_ *s = (struct MockServer_ *)arg;
   const char *response = "HTTP/1.1 200 OK\r\n"
@@ -206,6 +335,7 @@ static THREAD_FUNC_RETURN math_server_thread_func(THREAD_FUNC_ARG arg) {
   while (s->running) {
     socket_t client_fd;
     struct sockaddr_in client_addr;
+    size_t total_read = 0U;
 #if defined(_WIN32)
     int addr_len = sizeof(client_addr);
 #else
@@ -228,25 +358,47 @@ static THREAD_FUNC_RETURN math_server_thread_func(THREAD_FUNC_ARG arg) {
     /* Read Request */
     {
       char buffer[4096];
-      int bytes_read;
-      sleep_ms(100); /* Wait for body packets (e.g. from WinHTTP) */
-      bytes_read = (int)recv(client_fd, buffer, sizeof(buffer) - 1, 0);
-      if (bytes_read > 0) {
-        buffer[bytes_read] = '\0';
-        /* printf("MOCK SERVER GOT: %s\n", buffer); */
+      while (total_read < sizeof(buffer) - 1U) {
+        int bytes_read;
+        if (math_mock_server_wait_readable(client_fd, 250L) <= 0) {
+          break;
+        }
+#if defined(_WIN32)
+        bytes_read = (int)recv(client_fd, buffer + total_read,
+                               (int)(sizeof(buffer) - 1U - total_read), 0);
+#else
+        bytes_read = (int)recv(client_fd, buffer + total_read,
+                               sizeof(buffer) - 1U - total_read, 0);
+#endif
+        if (bytes_read <= 0) {
+          break;
+        }
+        total_read += (size_t)bytes_read;
+        buffer[total_read] = '\0';
+        if (math_mock_server_req_complete(buffer, total_read)) {
+          break;
+        }
+      }
+      if (total_read > 0U) {
+        buffer[total_read] = '\0';
 
         mutex_lock(&s->lock);
         if (s->captured_request)
           free(s->captured_request);
-        s->captured_request = (char *)malloc((size_t)bytes_read + 1);
+        s->captured_request = (char *)malloc(total_read + 1U);
         if (s->captured_request) {
-          memcpy(s->captured_request, buffer, (size_t)bytes_read + 1);
-          s->captured_len = (size_t)bytes_read;
+          memcpy(s->captured_request, buffer, total_read + 1U);
+          s->captured_len = total_read;
           s->has_request = 1;
           cond_signal(&s->cond_req_ready);
         }
         mutex_unlock(&s->lock);
       }
+    }
+
+    if (total_read == 0U) {
+      close_socket(client_fd);
+      continue;
     }
 
     /* Send Response */
@@ -265,6 +417,20 @@ static THREAD_FUNC_RETURN math_server_thread_func(THREAD_FUNC_ARG arg) {
 #else
     shutdown(client_fd, SHUT_WR);
 #endif
+    {
+      char drain_buf[512];
+      while (s->running && math_mock_server_wait_readable(client_fd, 25L) > 0) {
+        int dr;
+#if defined(_WIN32)
+        dr = (int)recv(client_fd, drain_buf, (int)sizeof(drain_buf), 0);
+#else
+        dr = (int)recv(client_fd, drain_buf, sizeof(drain_buf), 0);
+#endif
+        if (dr <= 0) {
+          break;
+        }
+      }
+    }
     close_socket(client_fd);
   }
 
