@@ -598,11 +598,11 @@ NO_DISCARD c_abstract_http_error_t http_client_send(struct HttpClient *client,
                                                     struct HttpRequest *req,
                                                     struct HttpResponse **res) {
   c_abstract_http_error_t rc = C_ABSTRACT_HTTP_SUCCESS;
-  char *orig_url = NULL;
+  char *eff_url = NULL;
   char *resolved_url = NULL;
   char *cookie_hdr = NULL;
   int added_cookie = 0;
-  int wrapped_progress = 0;
+  struct HttpRequest eff_req;
   struct CahClientProgressState prog_state;
   size_t max_retries = 0;
   size_t attempt = 0;
@@ -620,13 +620,13 @@ NO_DISCARD c_abstract_http_error_t http_client_send(struct HttpClient *client,
   }
 
   memset(&prog_state, 0, sizeof(prog_state));
-  orig_url = req->url;
+  eff_url = req->url;
   if (client->base_url && !strstr(req->url, "://")) {
     rc = client_join_base_url(client->base_url, req->url, &resolved_url);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       goto cleanup;
     }
-    req->url = resolved_url;
+    eff_url = resolved_url;
   }
 
   if (req->parts.count > 0 && !req->body) {
@@ -636,28 +636,8 @@ NO_DISCARD c_abstract_http_error_t http_client_send(struct HttpClient *client,
     }
   }
 
-  if (req->on_progress || req->cancel_token) {
-    prog_state.orig_on_chunk = req->on_chunk;
-    prog_state.orig_on_chunk_ud = req->on_chunk_user_data;
-    prog_state.orig_read_chunk = req->read_chunk;
-    prog_state.orig_read_chunk_ud = req->read_chunk_user_data;
-    prog_state.on_progress = req->on_progress;
-    prog_state.on_progress_ud = req->on_progress_user_data;
-    prog_state.cancel_token = req->cancel_token;
-    prog_state.expected_upload_len = req->expected_body_len;
-    if (req->on_chunk) {
-      req->on_chunk = client_progress_on_chunk_cb;
-      req->on_chunk_user_data = &prog_state;
-    }
-    if (req->read_chunk) {
-      req->read_chunk = client_progress_read_chunk_cb;
-      req->read_chunk_user_data = &prog_state;
-    }
-    wrapped_progress = 1;
-  }
-
   if (client->config.cookie_jar) {
-    rc = http_cookie_jar_build_header(client->config.cookie_jar, req->url,
+    rc = http_cookie_jar_build_header(client->config.cookie_jar, eff_url,
                                       &cookie_hdr);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       goto cleanup;
@@ -687,6 +667,27 @@ NO_DISCARD c_abstract_http_error_t http_client_send(struct HttpClient *client,
     }
   }
 
+  eff_req = *req;
+  eff_req.url = eff_url;
+  if (eff_req.on_progress || eff_req.cancel_token) {
+    prog_state.orig_on_chunk = eff_req.on_chunk;
+    prog_state.orig_on_chunk_ud = eff_req.on_chunk_user_data;
+    prog_state.orig_read_chunk = eff_req.read_chunk;
+    prog_state.orig_read_chunk_ud = eff_req.read_chunk_user_data;
+    prog_state.on_progress = eff_req.on_progress;
+    prog_state.on_progress_ud = eff_req.on_progress_user_data;
+    prog_state.cancel_token = eff_req.cancel_token;
+    prog_state.expected_upload_len = eff_req.expected_body_len;
+    if (eff_req.on_chunk) {
+      eff_req.on_chunk = client_progress_on_chunk_cb;
+      eff_req.on_chunk_user_data = &prog_state;
+    }
+    if (eff_req.read_chunk) {
+      eff_req.read_chunk = client_progress_read_chunk_cb;
+      eff_req.read_chunk_user_data = &prog_state;
+    }
+  }
+
   if (client->config.retry_policy != HTTP_RETRY_NONE &&
       client->config.retry_count > 0) {
     max_retries = (size_t)client->config.retry_count;
@@ -701,7 +702,7 @@ NO_DISCARD c_abstract_http_error_t http_client_send(struct HttpClient *client,
     prog_state.uploaded_bytes = 0;
     prog_state.downloaded_bytes = 0;
     attempt_res = NULL;
-    rc = client->send(client->transport, req, &attempt_res);
+    rc = client->send(client->transport, &eff_req, &attempt_res);
     if (rc != C_ABSTRACT_HTTP_SUCCESS) {
       if (attempt < max_retries &&
           (rc == C_ABSTRACT_HTTP_ERR_IO || rc == C_ABSTRACT_HTTP_ERR_TIMEOUT)) {
@@ -794,19 +795,12 @@ NO_DISCARD c_abstract_http_error_t http_client_send(struct HttpClient *client,
   }
 
 cleanup:
-  if (wrapped_progress) {
-    req->on_chunk = prog_state.orig_on_chunk;
-    req->on_chunk_user_data = prog_state.orig_on_chunk_ud;
-    req->read_chunk = prog_state.orig_read_chunk;
-    req->read_chunk_user_data = prog_state.orig_read_chunk_ud;
-  }
   if (added_cookie && req->headers.count > 0) {
     size_t ci = req->headers.count - 1;
     free(req->headers.headers[ci].key);
     free(req->headers.headers[ci].value);
     req->headers.count--;
   }
-  req->url = orig_url;
   free(resolved_url);
   free(cookie_hdr);
   if (attempt_res) {

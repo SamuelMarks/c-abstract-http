@@ -41,7 +41,8 @@ struct MockServerRequest {
  * Allocates memory and initializes synchronization primitives
  * (mutexes/conditions). Does not start the network thread yet.
  *
- * @return A handle to the server, or NULL on failure.
+ * @param[out] out Output pointer receiving the allocated server handle.
+ * @return C_ABSTRACT_HTTP_SUCCESS on success, error code on failure.
  */
 NO_DISCARD extern c_abstract_http_error_t mock_server_init(MockServerPtr *out);
 
@@ -51,6 +52,7 @@ NO_DISCARD extern c_abstract_http_error_t mock_server_init(MockServerPtr *out);
  * Stops the thread if running, closes sockets, and frees memory.
  *
  * @param[in] server The server handle.
+ * @return C_ABSTRACT_HTTP_SUCCESS on success, error code on failure.
  */
 NO_DISCARD extern c_abstract_http_error_t
 mock_server_destroy(MockServerPtr server);
@@ -93,23 +95,85 @@ mock_server_wait_for_request(MockServerPtr server,
  * @brief Helper to free the request content captured by wait_for_request.
  *
  * @param[in] req The request structure to clean.
+ * @return C_ABSTRACT_HTTP_SUCCESS on completion.
  */
 NO_DISCARD extern c_abstract_http_error_t
 mock_server_request_cleanup(struct MockServerRequest *req);
+
+/**
+ * @brief Synthetic test hook to inject captured request bytes into a server.
+ *
+ * @param[in] server Server handle.
+ * @param[in] data Null-terminated request string to store, or NULL.
+ * @return C_ABSTRACT_HTTP_SUCCESS on completion.
+ */
 NO_DISCARD extern c_abstract_http_error_t
 abstract_http_mock_server_force_request(MockServerPtr server, const char *data);
+
+/**
+ * @brief Query whether the mock server currently holds a captured request.
+ *
+ * @param[in] server Server handle.
+ * @param[out] out_has Output flag set to non-zero if a request is queued.
+ * @return C_ABSTRACT_HTTP_SUCCESS on completion.
+ */
 NO_DISCARD extern c_abstract_http_error_t
 abstract_http_mock_server_has_request(MockServerPtr server, int *out_has);
+
+/**
+ * @brief Clear any queued captured request from the mock server.
+ *
+ * @param[in] server Server handle.
+ * @return C_ABSTRACT_HTTP_SUCCESS on completion.
+ */
 NO_DISCARD extern c_abstract_http_error_t
 abstract_http_mock_server_clear_request(MockServerPtr server);
+
+/**
+ * @brief Override the listening socket descriptor on a mock server for tests.
+ *
+ * @param[in] server Server handle.
+ * @param[in] fd Socket descriptor value to install.
+ * @return C_ABSTRACT_HTTP_SUCCESS on completion.
+ */
 NO_DISCARD extern c_abstract_http_error_t
 abstract_http_mock_server_force_fd(MockServerPtr server, int fd);
+
+/**
+ * @brief Signal the request-ready condition variable on a mock server.
+ *
+ * @param[in] server Server handle.
+ * @return C_ABSTRACT_HTTP_SUCCESS on completion.
+ */
 NO_DISCARD extern c_abstract_http_error_t
 abstract_http_mock_server_signal_ready(MockServerPtr server);
+
+/**
+ * @brief Invoke the mock server worker routine once with `running = 0`.
+ *
+ * @param[in] server Server handle.
+ * @return C_ABSTRACT_HTTP_SUCCESS on completion.
+ */
 NO_DISCARD extern c_abstract_http_error_t
 abstract_http_mock_server_run_thread_once(MockServerPtr server);
+
+/**
+ * @brief Override the `running` state flag on a mock server for edge tests.
+ *
+ * @param[in] server Server handle.
+ * @param[in] running Desired running state flag.
+ * @return C_ABSTRACT_HTTP_SUCCESS on completion.
+ */
 NO_DISCARD extern c_abstract_http_error_t
 abstract_http_mock_server_force_running(MockServerPtr server, int running);
+
+/**
+ * @brief Override the recorded listening port on a mock server for edge tests.
+ *
+ * @param[in] server Server handle.
+ * @param[in] port Desired port value.
+ * @return C_ABSTRACT_HTTP_SUCCESS on completion.
+ */
 NO_DISCARD extern c_abstract_http_error_t
 abstract_http_mock_server_force_port(MockServerPtr server, int port);
 

@@ -16,27 +16,19 @@
 #if defined(C_ABSTRACT_HTTP_TEST_OOM) ||                                       \
     defined(C_ABSTRACT_HTTP_ENABLE_COVERAGE) ||                                \
     defined(C_ABSTRACT_HTTP_MOCK_ALLOC)
+/** @brief Redirect fwrite to mock implementation during fault-injection tests
+ */
 #define fwrite c_abstract_http_mock_fwrite
+/** @brief Redirect fclose to mock implementation during fault-injection tests
+ */
 #define fclose c_abstract_http_mock_fclose
 #endif
 
-/**
- * @brief Prints precondition failure message to stderr.
- *
- * @return C_ABSTRACT_HTTP_SUCCESS on completion.
- */
 NO_DISCARD c_abstract_http_error_t abstract_http_precondition_failed(void) {
   fputs("abstract_http_precondition_failed\n", stderr);
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
-/**
- * @brief Writes string contents to a specified file.
- *
- * @param[in] filename The path to destination file.
- * @param[in] contents The string content to write.
- * @return C_ABSTRACT_HTTP_SUCCESS on success, error enum on failure.
- */
 NO_DISCARD c_abstract_http_error_t write_to_file(const char *const filename,
                                                  const char *const contents) {
   FILE *fh;

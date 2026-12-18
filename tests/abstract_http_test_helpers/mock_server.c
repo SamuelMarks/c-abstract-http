@@ -1,12 +1,15 @@
 #ifndef _DEFAULT_SOURCE
+/** @brief Enable default BSD/POSIX definitions on glibc */
 #define _DEFAULT_SOURCE 1
 #endif
 #ifdef __APPLE__
 #ifndef _DARWIN_C_SOURCE
+/** @brief Enable Darwin BSD socket/select extensions */
 #define _DARWIN_C_SOURCE 1
 #endif
 #endif
 #ifndef _XOPEN_SOURCE
+/** @brief Enable X/Open 500 `usleep` and socket declarations */
 #define _XOPEN_SOURCE 500
 #endif
 
@@ -22,6 +25,9 @@
  */
 
 /* clang-format off */
+#undef recv
+#undef select
+
 #include "mock_server.h"
 
 #include <errno.h>
@@ -29,18 +35,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-#undef recv
-#undef select
 #include "../mock_alloc.h"
 
+/** @brief Route getsockname through mock wrapper for fault-injection tests */
 #define getsockname c_abstract_http_mock_getsockname
 
+/** @brief Fault-injection flag forcing condition-variable wait failure */
 int g_mock_server_cond_wait_fail = 0;
 
 /* --- Platform Specifics --- */
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
+/** @brief Exclude rarely-used Windows declarations */
 #define WIN32_LEAN_AND_MEAN
 #endif
 
@@ -73,33 +80,77 @@ int g_mock_server_cond_wait_fail = 0;
 
 #if defined(_WIN32)
 
+/** @brief Platform socket descriptor type */
 typedef SOCKET socket_t;
+/** @brief Platform thread handle type */
 typedef HANDLE thread_t;
+/** @brief Platform mutex primitive type */
 typedef CRITICAL_SECTION mutex_t;
 #if (defined(_MSC_VER) && _MSC_VER < 1600) ||                                  \
     (defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600)
+/** @brief Legacy Win32 event handle condition type */
 typedef HANDLE cond_t;
 #else
+/** @brief Native Win32 condition variable type */
 typedef CONDITION_VARIABLE cond_t;
 #endif
 
+/** @brief Invalid socket sentinel */
 #define INVALID_SOCK INVALID_SOCKET
+/** @brief Socket error sentinel */
 #define SOCK_ERROR SOCKET_ERROR
+/** @brief Platform thread start routine return convention */
 #define THREAD_FUNC_RETURN unsigned __stdcall
+/** @brief Platform thread start routine parameter type */
 #define THREAD_FUNC_ARG void *
+/** @brief Platform thread return value typedef */
 typedef unsigned thread_ret_t;
 
+/**
+ * @brief Sleep for `ms` milliseconds.
+ * @param ms Duration in milliseconds.
+ */
 static void sleep_ms(int ms) { Sleep((DWORD)ms); }
 
+/**
+ * @brief Initialize a mutex primitive.
+ * @param m Mutex pointer.
+ */
 static void mutex_init(mutex_t *m) { InitializeCriticalSection(m); }
+/**
+ * @brief Destroy a mutex primitive.
+ * @param m Mutex pointer.
+ */
 static void mutex_destroy(mutex_t *m) { DeleteCriticalSection(m); }
+/**
+ * @brief Acquire a mutex lock.
+ * @param m Mutex pointer.
+ */
 static void mutex_lock(mutex_t *m) { EnterCriticalSection(m); }
+/**
+ * @brief Release a mutex lock.
+ * @param m Mutex pointer.
+ */
 static void mutex_unlock(mutex_t *m) { LeaveCriticalSection(m); }
 
 #if (defined(_MSC_VER) && _MSC_VER < 1600) ||                                  \
     (defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600)
+/**
+ * @brief Initialize a condition event handle.
+ * @param c Condition handle pointer.
+ */
 static void cond_init(HANDLE *c) { *c = CreateEvent(NULL, FALSE, FALSE, NULL); }
+/**
+ * @brief Signal a condition event handle.
+ * @param c Condition handle pointer.
+ */
 static void cond_signal(HANDLE *c) { SetEvent(*c); }
+/**
+ * @brief Wait on a condition event handle while releasing `m`.
+ * @param c Condition handle pointer.
+ * @param m Associated mutex pointer.
+ * @return C_ABSTRACT_HTTP_SUCCESS on wake, or error enum on failure.
+ */
 NO_DISCARD static c_abstract_http_error_t cond_wait(HANDLE *c, mutex_t *m) {
   if (g_mock_server_cond_wait_fail)
     return C_ABSTRACT_HTTP_ERR_IO;
@@ -109,8 +160,22 @@ NO_DISCARD static c_abstract_http_error_t cond_wait(HANDLE *c, mutex_t *m) {
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 #else
+/**
+ * @brief Initialize a Win32 condition variable.
+ * @param c Condition variable pointer.
+ */
 static void cond_init(cond_t *c) { InitializeConditionVariable(c); }
+/**
+ * @brief Wake one waiter on a Win32 condition variable.
+ * @param c Condition variable pointer.
+ */
 static void cond_signal(cond_t *c) { WakeConditionVariable(c); }
+/**
+ * @brief Wait on a Win32 condition variable with `m` locked.
+ * @param c Condition variable pointer.
+ * @param m Associated critical section pointer.
+ * @return C_ABSTRACT_HTTP_SUCCESS on wake, or error enum on timeout/failure.
+ */
 NO_DISCARD static c_abstract_http_error_t cond_wait(cond_t *c, mutex_t *m) {
   if (g_mock_server_cond_wait_fail)
     return C_ABSTRACT_HTTP_ERR_IO;
@@ -119,38 +184,90 @@ NO_DISCARD static c_abstract_http_error_t cond_wait(cond_t *c, mutex_t *m) {
 }
 #endif
 
+/**
+ * @brief Close a platform socket descriptor.
+ * @param s Socket descriptor.
+ */
 static void close_socket(socket_t s) { closesocket(s); }
 
+/**
+ * @brief Initialize platform networking subsystem.
+ * @return C_ABSTRACT_HTTP_SUCCESS on success, or error enum on failure.
+ */
 NO_DISCARD static c_abstract_http_error_t platform_init(void) {
   WSADATA wsa;
   return WSAStartup(MAKEWORD(2, 2), &wsa) == 0 ? C_ABSTRACT_HTTP_SUCCESS
                                                : C_ABSTRACT_HTTP_ERR_IO;
 }
+/** @brief Tear down platform networking subsystem. */
 static void platform_cleanup(void) { WSACleanup(); }
 
 #else /* POSIX */
 
+/** @brief Platform socket descriptor type */
 typedef int socket_t;
+/** @brief Platform thread handle type */
 typedef pthread_t thread_t;
+/** @brief Platform mutex primitive type */
 typedef pthread_mutex_t mutex_t;
+/** @brief Platform condition variable type */
 typedef pthread_cond_t cond_t;
 
+/** @brief Invalid socket sentinel */
 #define INVALID_SOCK (-1)
+/** @brief Socket error sentinel */
 #define SOCK_ERROR (-1)
+/** @brief Platform thread start routine return convention */
 #define THREAD_FUNC_RETURN void *
+/** @brief Platform thread start routine parameter type */
 #define THREAD_FUNC_ARG void *
+/** @brief Platform thread return value typedef */
 typedef void *thread_ret_t;
 
+/**
+ * @brief Sleep for `ms` milliseconds.
+ * @param ms Duration in milliseconds.
+ */
 static void sleep_ms(int ms) { usleep((unsigned int)(ms * 1000)); }
 
+/**
+ * @brief Initialize a POSIX mutex.
+ * @param m Mutex pointer.
+ */
 static void mutex_init(mutex_t *m) { pthread_mutex_init(m, NULL); }
+/**
+ * @brief Destroy a POSIX mutex.
+ * @param m Mutex pointer.
+ */
 static void mutex_destroy(mutex_t *m) { pthread_mutex_destroy(m); }
+/**
+ * @brief Acquire a POSIX mutex lock.
+ * @param m Mutex pointer.
+ */
 static void mutex_lock(mutex_t *m) { pthread_mutex_lock(m); }
+/**
+ * @brief Release a POSIX mutex lock.
+ * @param m Mutex pointer.
+ */
 static void mutex_unlock(mutex_t *m) { pthread_mutex_unlock(m); }
 
+/**
+ * @brief Initialize a POSIX condition variable.
+ * @param c Condition variable pointer.
+ */
 static void cond_init(cond_t *c) { pthread_cond_init(c, NULL); }
+/**
+ * @brief Signal one waiter on a POSIX condition variable.
+ * @param c Condition variable pointer.
+ */
 static void cond_signal(cond_t *c) { pthread_cond_signal(c); }
 
+/**
+ * @brief Wait on a POSIX condition variable with `m` locked.
+ * @param c Condition variable pointer.
+ * @param m Associated mutex pointer.
+ * @return C_ABSTRACT_HTTP_SUCCESS on wake, or error enum on failure.
+ */
 NO_DISCARD static c_abstract_http_error_t cond_wait(cond_t *c, mutex_t *m) {
   if (g_mock_server_cond_wait_fail)
     return C_ABSTRACT_HTTP_ERR_IO;
@@ -158,18 +275,27 @@ NO_DISCARD static c_abstract_http_error_t cond_wait(cond_t *c, mutex_t *m) {
                                       : C_ABSTRACT_HTTP_ERR_IO;
 }
 
+/**
+ * @brief Close a POSIX socket descriptor.
+ * @param s Socket descriptor.
+ */
 static void close_socket(socket_t s) { close(s); }
 
+/**
+ * @brief Initialize platform networking subsystem (no-op on POSIX).
+ * @return C_ABSTRACT_HTTP_SUCCESS.
+ */
 NO_DISCARD static c_abstract_http_error_t platform_init(void) {
   return C_ABSTRACT_HTTP_SUCCESS;
 }
+/** @brief Tear down platform networking subsystem (no-op on POSIX). */
 static void platform_cleanup(void) {}
 
 #endif
 
 /* --- Internal Structure --- */
 
-/** \brief mock */
+/** @brief Internal mock server state container */
 struct MockServer_ {
   socket_t server_fd;   /**< Listening socket */
   int port;             /**< Bound port */
@@ -178,16 +304,15 @@ struct MockServer_ {
   thread_t thread; /**< Thread handle */
 
   /* Request capture */
-  char *captured_request; /**< Buffer for recieved data */
+  char *captured_request; /**< Buffer for received data */
   size_t captured_len;    /**< Length */
 
   /* Sync */
-  /** @brief lock */
+  /** @brief Synchronization mutex protecting request capture */
   mutex_t lock;
-  /** @brief has_request */
-  /** @brief cond_req_ready */
-  cond_t cond_req_ready; /* Signaled when a request is parsed */
-  /** @brief has_request */
+  /** @brief Condition signaled when a request is captured */
+  cond_t cond_req_ready;
+  /** @brief Non-zero when `captured_request` holds an unconsumed request */
   int has_request;
 
   int init_success; /**< Flag for lazy winsock init tracking */
@@ -195,6 +320,11 @@ struct MockServer_ {
 
 /* --- Thread Routine --- */
 
+/**
+ * @brief Warning-safe helper adding `fd` to an `fd_set`.
+ * @param fd Socket descriptor to add.
+ * @param set Destination `fd_set`.
+ */
 static void mock_server_fd_set(socket_t fd, fd_set *set) {
 #if defined(_WIN32)
   u_int i;
@@ -213,6 +343,12 @@ static void mock_server_fd_set(socket_t fd, fd_set *set) {
 #endif
 }
 
+/**
+ * @brief Wait up to `timeout_ms` for `fd` to become readable via `select()`.
+ * @param fd Socket descriptor to poll.
+ * @param timeout_ms Timeout in milliseconds.
+ * @return Positive if readable, 0 on timeout, negative on error.
+ */
 static int math_mock_server_wait_readable(socket_t fd, long timeout_ms) {
   fd_set rfds;
   struct timeval tv;
@@ -230,6 +366,13 @@ static int math_mock_server_wait_readable(socket_t fd, long timeout_ms) {
 #endif
 }
 
+/**
+ * @brief Case-insensitive ASCII prefix match over a bounded buffer slice.
+ * @param s Input buffer slice.
+ * @param max_n Maximum readable bytes in `s`.
+ * @param lit Null-terminated ASCII prefix literal.
+ * @return Non-zero if `s` starts with `lit` case-insensitively, 0 otherwise.
+ */
 static int math_mock_server_ci_prefix(const char *s, size_t max_n,
                                       const char *lit) {
   size_t i;
@@ -254,6 +397,12 @@ static int math_mock_server_ci_prefix(const char *s, size_t max_n,
   return 1;
 }
 
+/**
+ * @brief Determine whether an accumulated HTTP/1.x request buffer is complete.
+ * @param buf Null-terminated request buffer.
+ * @param len Number of bytes in `buf`.
+ * @return Non-zero when headers and any declared payload have arrived.
+ */
 static int math_mock_server_req_complete(const char *buf, size_t len) {
   const char *hdr_end;
   const char *line;
@@ -323,6 +472,11 @@ static int math_mock_server_req_complete(const char *buf, size_t len) {
   return 1;
 }
 
+/**
+ * @brief Background accept/read/respond worker thread entry point.
+ * @param arg Pointer to `struct MockServer_`.
+ * @return Thread exit code (`0` / `NULL`).
+ */
 static THREAD_FUNC_RETURN math_server_thread_func(THREAD_FUNC_ARG arg) {
   struct MockServer_ *s = (struct MockServer_ *)arg;
   const char *response = "HTTP/1.1 200 OK\r\n"
@@ -473,6 +627,11 @@ NO_DISCARD c_abstract_http_error_t mock_server_init(MockServerPtr *out) {
   return C_ABSTRACT_HTTP_SUCCESS;
 }
 
+/**
+ * @brief Convert a 16-bit network-byte-order integer to host byte order.
+ * @param netshort 16-bit network-order port integer.
+ * @return Host-byte-order 16-bit integer.
+ */
 static unsigned short math_portable_ntohs(unsigned short netshort) {
   const unsigned char *b = (const unsigned char *)&netshort;
   return (unsigned short)(((unsigned short)b[0] << 8) | (unsigned short)b[1]);
